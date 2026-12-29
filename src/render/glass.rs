@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
-    PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Stroke, Transform,
+    PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform,
 };
 
 #[derive(Debug, Clone)]
@@ -586,30 +586,28 @@ pub fn draw_arc(
     }
 }
 
-/// Draw multi-layer soft shadow behind a rounded slab or circle.
+/// Draw clean multi-layer soft neutral shadow behind a frosted white slab.
 pub fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let layers = [
-        (12.0, 5.0, 14u8),
-        (9.0, 4.0, 20u8),
-        (6.0, 3.0, 26u8),
-        (3.5, 2.0, 32u8),
-        (1.5, 1.0, 38u8),
+        (11.0, 5.0, 10u8),
+        (8.0, 4.0, 15u8),
+        (5.0, 2.5, 20u8),
+        (2.5, 1.5, 24u8),
     ];
     for (spread, dy, alpha) in layers {
         fill_rounded_rect(
             pixmap,
             x - spread,
-            y - spread * 0.6 + dy,
+            y - spread * 0.55 + dy,
             w + spread * 2.0,
             h + spread * 2.0,
             r + spread * 0.85,
-            [0, 0, 0, alpha],
+            [15, 23, 42, alpha],
         );
     }
 }
 
-/// Fill a Liquid Glass slab (rounded rectangle) with live wallpaper-aligned refraction,
-/// curved edge lens magnification, dark optical glaze, top specular bloom, and luminous bevels.
+/// Fill a clean Frosted White Blur slab over live blurred wallpaper (no liquid glass optics).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_slab(
     pixmap: &mut Pixmap,
@@ -621,7 +619,7 @@ pub fn draw_glass_slab(
     wp: &WallpaperCache,
     win_rel_x: f32,
     win_rel_y: f32,
-    pointer: Option<(f32, f32)>,
+    _pointer: Option<(f32, f32)>,
 ) -> Option<Mask> {
     draw_soft_shadow(pixmap, x, y, w, h, r);
 
@@ -629,7 +627,7 @@ pub fn draw_glass_slab(
     let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
     mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
 
-    // Paint live wallpaper-aligned frosted core + optical edge lens rim directly into pixels
+    // Paint smooth live blurred wallpaper substrate directly into pixels
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
     let mask_data = mask.data();
@@ -638,8 +636,6 @@ pub fn draw_glass_slab(
     let y0 = (y.floor() as isize).max(0) as usize;
     let x1 = ((x + w).ceil() as usize).min(pw);
     let y1 = ((y + h).ceil() as usize).min(ph);
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
 
     for py in y0..y1 {
         let fy = py as f32;
@@ -649,70 +645,21 @@ pub fn draw_glass_slab(
                 continue;
             }
             let fx = px as f32;
-            let edge_d = (fx - x).min(x + w - fx).min(fy - y).min(y + h - fy);
-            let rgb = if edge_d < 8.0 {
-                // Optical edge magnification refraction
-                let sx = cx + (fx - cx) * 1.05;
-                let sy = cy + (fy - cy) * 1.05;
-                wp.sample_rim(win_rel_x + sx, win_rel_y + sy)
-                    .or_else(|| wp.sample_core(win_rel_x + fx, win_rel_y + fy))
-                    .unwrap_or([24, 30, 44])
-            } else {
-                wp.sample_core(win_rel_x + fx, win_rel_y + fy)
-                    .unwrap_or([20, 26, 38])
-            };
+            let rgb = wp
+                .sample_core(win_rel_x + fx, win_rel_y + fy)
+                .unwrap_or([236, 240, 246]);
             let idx = (py * pw + px) * 4;
             blend_pixel_premul(dst, idx, rgb[0], rgb[1], rgb[2], a);
         }
     }
 
-    // Translucent dark-tinted optical glaze (guarantees crisp >= 7:1 white text contrast)
+    // Clean translucent white matte frosted overlay (subtle cool tint, crisp readability)
     if let Some(shader) = LinearGradient::new(
         Point::from_xy(x, y),
-        Point::from_xy(x + w * 0.45, y + h),
+        Point::from_xy(x, y + h),
         vec![
-            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 48)),
-            GradientStop::new(0.24, Color::from_rgba8(215, 232, 255, 20)),
-            GradientStop::new(0.62, Color::from_rgba8(12, 18, 30, 108)),
-            GradientStop::new(1.0, Color::from_rgba8(8, 12, 22, 140)),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
-    }
-
-    // Top curved catchlight bloom
-    if let Some(shader) = LinearGradient::new(
-        Point::from_xy(0.0, y),
-        Point::from_xy(0.0, y + 72.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 44)),
-            GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
-    }
-
-    // Pointer-reactive specular reflection
-    let (mx, my, alpha) = match pointer {
-        Some((px, py)) => (px, py, 36u8),
-        None => (x + w * 0.28, y + h * 0.14, 20u8),
-    };
-    if let Some(shader) = RadialGradient::new(
-        Point::from_xy(mx, my),
-        Point::from_xy(mx, my),
-        190.0,
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, alpha)),
-            GradientStop::new(0.55, Color::from_rgba8(230, 244, 255, alpha / 3)),
-            GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 214)),
+            GradientStop::new(1.0, Color::from_rgba8(246, 249, 253, 206)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -725,54 +672,28 @@ pub fn draw_glass_slab(
     Some(mask)
 }
 
-/// Finish a Liquid Glass slab with crisp luminous inner & outer bevel strokes.
+/// Finish a clean frosted white slab with a crisp subtle hairline border.
 pub fn draw_glass_slab_rim(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
-    if let Some(inner) = rounded_rect_path(x + 1.0, y + 1.0, w - 2.0, h - 2.0, (r - 1.0).max(1.0)) {
-        if let Some(shader) = LinearGradient::new(
-            Point::from_xy(x, y),
-            Point::from_xy(x + w * 0.25, y + h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 160)),
-                GradientStop::new(0.28, Color::from_rgba8(255, 255, 255, 56)),
-                GradientStop::new(0.76, Color::from_rgba8(255, 255, 255, 22)),
-                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 70)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            let mut paint = Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: 1.25,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&inner, &paint, &stroke, Transform::identity(), None);
-        }
-    }
-
-    if let Some(outer) = rounded_rect_path(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
-        if let Some(shader) = LinearGradient::new(
-            Point::from_xy(x, y),
-            Point::from_xy(x, y + h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 118)),
-                GradientStop::new(0.5, Color::from_rgba8(255, 255, 255, 52)),
-                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 78)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            let mut paint = Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: 1.0,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&outer, &paint, &stroke, Transform::identity(), None);
-        }
-    }
+    stroke_rounded_rect(
+        pixmap,
+        x + 1.0,
+        y + 1.0,
+        w - 2.0,
+        h - 2.0,
+        (r - 1.0).max(1.0),
+        1.0,
+        [255, 255, 255, 232],
+    );
+    stroke_rounded_rect(
+        pixmap,
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        h - 1.0,
+        r,
+        1.0,
+        [15, 23, 42, 34],
+    );
 }
 
 /// Convert tiny-skia premultiplied RGBA pixmap bytes into X11 32-bit BGRA (little-endian ARGB).

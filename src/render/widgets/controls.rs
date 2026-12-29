@@ -32,7 +32,7 @@ pub fn render_controls(
     let sw = (ww - HUB_GUTTER * 2) as f32;
     let sh = (wh - HUB_GUTTER * 2) as f32;
 
-    draw_glass_slab(&mut pm, sx, sy, sw, sh, 28.0, wp, win_rel_x, win_rel_y, pointer);
+    draw_glass_slab(&mut pm, sx, sy, sw, sh, 26.0, wp, win_rel_x, win_rel_y, pointer);
     let content_y = draw_widget_header(
         &mut pm, fonts, &mut hitboxes, sx, sy, sw, "Controls", is_popout, hover_id, pressed_id,
     );
@@ -40,10 +40,9 @@ pub fn render_controls(
     let cx = sx + 16.0;
     let cw = sw - 32.0;
 
-    // Volume control capsule
     let vy = content_y + 4.0;
-    fill_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, [255, 255, 255, 20]);
-    stroke_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, 1.0, [255, 255, 255, 44]);
+    fill_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, [255, 255, 255, 190]);
+    stroke_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, 1.0, [15, 23, 42, 26]);
 
     let vol_lbl = if sys.muted {
         "Volume · Muted".into()
@@ -52,10 +51,9 @@ pub fn render_controls(
     };
     fonts.draw_text_opts(
         &mut pm, &vol_lbl, cx + 12.0, vy + 18.0, 12.0, true, false,
-        [255, 255, 255, 236], false, false, true, false, false,
+        [15, 23, 42, 244], false, false, true, false, false,
     );
 
-    // Stepper buttons on right: [ - ] [ + ] [ Mute ]
     let mut bx = cx + cw - 10.0;
     for (id, lbl, w) in [
         ("ctrl_mute", if sys.muted { "Unmute" } else { "Mute" }, 54.0),
@@ -67,28 +65,27 @@ pub fn render_controls(
         let active = id == "ctrl_mute" && sys.muted;
         fill_rounded_rect(
             &mut pm, bx, vy + 7.0, w, 23.0, 11.5,
-            if active { [248, 113, 113, 72] } else { [255, 255, 255, if hover { 52 } else { 28 }] },
+            if active { [220, 38, 38, 235] } else { [255, 255, 255, if hover { 250 } else { 220 }] },
         );
-        stroke_rounded_rect(&mut pm, bx, vy + 7.0, w, 23.0, 11.5, 1.0, [255, 255, 255, 62]);
+        stroke_rounded_rect(&mut pm, bx, vy + 7.0, w, 23.0, 11.5, 1.0, [15, 23, 42, if active { 40 } else { 32 }]);
         fonts.draw_text_opts(
             &mut pm, lbl, bx + w * 0.5, vy + 18.5, 11.0, true, false,
-            [255, 255, 255, 245], true, false, true, false, false,
+            if active { [255, 255, 255, 255] } else { [15, 23, 42, 244] },
+            true, false, true, false, false,
         );
         hitboxes.push(Hitbox::new(id, bx, vy + 7.0, w, 23.0));
         bx -= 6.0;
     }
 
-    // Volume liquid bar
     let bar_x = cx + 12.0;
     let bar_y = vy + 43.0;
     let bar_w = cw - 24.0;
-    fill_rounded_rect(&mut pm, bar_x, bar_y, bar_w, 7.0, 3.5, [0, 0, 0, 74]);
+    fill_rounded_rect(&mut pm, bar_x, bar_y, bar_w, 7.0, 3.5, [15, 23, 42, 22]);
     let vfrac = (sys.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
     if vfrac > 0.01 && !sys.muted {
-        fill_rounded_rect(&mut pm, bar_x, bar_y, (bar_w * vfrac).max(7.0), 7.0, 3.5, [96, 200, 255, 242]);
+        fill_rounded_rect(&mut pm, bar_x, bar_y, (bar_w * vfrac).max(7.0), 7.0, 3.5, [2, 132, 199, 242]);
     }
 
-    // 2×2 Quick Assistive Action Tiles
     let grid_y = vy + 74.0;
     let gap = 10.0;
     let tile_w = (cw - gap) * 0.5;
@@ -119,23 +116,24 @@ pub fn render_controls(
         let hover = hover_id == Some(*id);
         fill_rounded_rect(
             &mut pm, tx, ty, tile_w, tile_h, 15.0,
-            if *active { [96, 200, 255, 52] } else { [255, 255, 255, if hover { 42 } else { 22 }] },
+            if *active { [2, 132, 199, 28] } else { [255, 255, 255, if hover { 240 } else { 190 }] },
         );
         stroke_rounded_rect(
             &mut pm, tx, ty, tile_w, tile_h, 15.0, 1.0,
-            if *active { [125, 211, 252, 145] } else { [255, 255, 255, if hover { 82 } else { 44 }] },
+            if *active { [2, 132, 199, 125] } else { [15, 23, 42, if hover { 46 } else { 26 }] },
         );
         fonts.draw_text_opts(
             &mut pm, title, tx + 12.0, ty + 20.0, 12.5, true, false,
-            [255, 255, 255, 246], false, false, true, false, false,
+            if *active { [3, 105, 161, 255] } else { [15, 23, 42, 246] },
+            false, false, true, false, false,
         );
         fonts.draw_text_opts(
             &mut pm, sub, tx + 12.0, ty + 37.0, 10.5, false, false,
-            [255, 255, 255, 165], false, false, true, false, false,
+            [71, 85, 105, 220], false, false, true, false, false,
         );
         hitboxes.push(Hitbox::new(*id, tx, ty, tile_w, tile_h));
     }
 
-    draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 28.0);
+    draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 26.0);
     (pm, hitboxes)
 }

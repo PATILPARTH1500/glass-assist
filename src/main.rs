@@ -692,13 +692,10 @@ fn main() {
                     }
                 }
                 UiEvent::Leave { win } => {
-                    if win == hub_win {
-                        ball_press_root = None;
-                        ball_drag_started = false;
-                    }
+                    // Only clear hover/pointer on genuine pointer leave; never wipe an active press
+                    // so ButtonRelease still fires reliably on XWayland/Mutter!
                     if let Some(u) = ui_states.get_mut(&win) {
                         u.hover_id = None;
-                        u.pressed_id = None;
                         u.pointer = None;
                         mark_dirty(&mut dirty_windows, win);
                     }

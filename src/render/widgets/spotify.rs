@@ -35,7 +35,7 @@ pub fn render_spotify(
     let sw = (ww - HUB_GUTTER * 2) as f32;
     let sh = (wh - HUB_GUTTER * 2) as f32;
 
-    draw_glass_slab(&mut pm, sx, sy, sw, sh, 28.0, wp, win_rel_x, win_rel_y, pointer);
+    draw_glass_slab(&mut pm, sx, sy, sw, sh, 26.0, wp, win_rel_x, win_rel_y, pointer);
 
     let header_title = if media.player_bus.is_some() && !media.player_name.is_empty() {
         media.player_name.as_str()
@@ -50,20 +50,19 @@ pub fn render_spotify(
     let cw = sw - 36.0;
 
     if media.player_bus.is_none() || (media.title.is_empty() && !media.playing) {
-        // Clean idle state with Open Spotify action
         let mid_x = sx + sw * 0.5;
         let icon_y = content_y + 44.0;
-        fill_circle(&mut pm, mid_x, icon_y, 26.0, [255, 255, 255, 22]);
-        stroke_circle(&mut pm, mid_x, icon_y, 26.0, 1.0, [255, 255, 255, 52]);
-        draw_tile_spotify(&mut pm, mid_x, icon_y, [255, 255, 255, 230]);
+        fill_circle(&mut pm, mid_x, icon_y, 26.0, [255, 255, 255, 200]);
+        stroke_circle(&mut pm, mid_x, icon_y, 26.0, 1.0, [15, 23, 42, 26]);
+        draw_tile_spotify(&mut pm, mid_x, icon_y, [15, 23, 42, 225]);
 
         fonts.draw_text_opts(
             &mut pm, "Nothing playing", mid_x, icon_y + 44.0, 13.5, true, false,
-            [255, 255, 255, 232], true, false, true, false, false,
+            [15, 23, 42, 244], true, false, true, false, false,
         );
         fonts.draw_text_opts(
             &mut pm, "Play Spotify Desktop or Web", mid_x, icon_y + 64.0, 11.5, false, false,
-            [255, 255, 255, 165], true, false, true, false, false,
+            [71, 85, 105, 220], true, false, true, false, false,
         );
 
         let bw = 136.0;
@@ -71,26 +70,24 @@ pub fn render_spotify(
         let bx = mid_x - bw * 0.5;
         let by = icon_y + 88.0;
         let hover = hover_id == Some("media_open_spotify");
-        fill_rounded_rect(&mut pm, bx, by, bw, bh, 16.0, [74, 222, 128, if hover { 90 } else { 62 }]);
-        stroke_rounded_rect(&mut pm, bx, by, bw, bh, 16.0, 1.0, [134, 239, 172, 165]);
+        fill_rounded_rect(&mut pm, bx, by, bw, bh, 16.0, [22, 163, 74, if hover { 255 } else { 235 }]);
         fonts.draw_text_opts(
             &mut pm, "Open Spotify", mid_x, by + bh * 0.5, 12.5, true, false,
-            [255, 255, 255, 250], true, false, true, false, false,
+            [255, 255, 255, 255], true, false, true, false, false,
         );
         hitboxes.push(Hitbox::new("media_open_spotify", bx, by, bw, bh));
     } else {
-        // Album art + Track Info
         let art_s = 72.0;
         let art_x = cx;
         let art_y = content_y + 6.0;
 
         if let Some((aw, ah, ref rgba)) = media.art_rgba_96 {
             blit_rounded_rgba(&mut pm, art_x, art_y, art_s, art_s, 14.0, aw, ah, rgba);
-            stroke_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, 1.0, [255, 255, 255, 72]);
+            stroke_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, 1.0, [15, 23, 42, 30]);
         } else {
-            fill_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, [255, 255, 255, 26]);
-            stroke_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, 1.0, [255, 255, 255, 62]);
-            draw_tile_spotify(&mut pm, art_x + art_s * 0.5, art_y + art_s * 0.5, [255, 255, 255, 230]);
+            fill_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, [255, 255, 255, 200]);
+            stroke_rounded_rect(&mut pm, art_x, art_y, art_s, art_s, 14.0, 1.0, [15, 23, 42, 26]);
+            draw_tile_spotify(&mut pm, art_x + art_s * 0.5, art_y + art_s * 0.5, [15, 23, 42, 220]);
         }
 
         let tx = art_x + art_s + 14.0;
@@ -99,45 +96,42 @@ pub fn render_spotify(
         let title_trunc = fonts.truncate_text(title_str, max_tw, 14.0, true, false);
         fonts.draw_text_opts(
             &mut pm, &title_trunc, tx, art_y + 18.0, 14.0, true, false,
-            [255, 255, 255, 248], false, false, true, true, false,
+            [15, 23, 42, 248], false, false, true, false, false,
         );
 
         let artist_str = if media.artist.is_empty() { &media.player_name } else { &media.artist };
         let artist_trunc = fonts.truncate_text(artist_str, max_tw, 12.0, false, false);
         fonts.draw_text_opts(
             &mut pm, &artist_trunc, tx, art_y + 38.0, 12.0, false, false,
-            [255, 255, 255, 195], false, false, true, false, false,
+            [71, 85, 105, 232], false, false, true, false, false,
         );
 
         let state_lbl = if media.playing { "Playing" } else { "Paused" };
         fonts.draw_text_opts(
             &mut pm, state_lbl, tx, art_y + 56.0, 10.5, true, true,
-            if media.playing { [134, 239, 172, 235] } else { [255, 255, 255, 145] },
+            if media.playing { [21, 128, 61, 250] } else { [100, 116, 139, 220] },
             false, false, true, false, false,
         );
 
-        // Progress bar
         let py = art_y + art_s + 18.0;
-        fill_rounded_rect(&mut pm, cx, py, cw, 5.5, 2.75, [0, 0, 0, 76]);
-        stroke_rounded_rect(&mut pm, cx, py, cw, 5.5, 2.75, 0.8, [255, 255, 255, 36]);
+        fill_rounded_rect(&mut pm, cx, py, cw, 5.5, 2.75, [15, 23, 42, 24]);
         if media.duration_secs > 0 {
             let frac = (media.position_secs as f32 / media.duration_secs as f32).clamp(0.0, 1.0);
             let fw = (cw * frac).max(6.0);
-            fill_rounded_rect(&mut pm, cx, py, fw, 5.5, 2.75, [74, 222, 128, 245]);
+            fill_rounded_rect(&mut pm, cx, py, fw, 5.5, 2.75, [22, 163, 74, 248]);
         }
 
         fonts.draw_text_opts(
             &mut pm, &fmt_time(media.position_secs), cx, py + 15.0, 10.0, false, true,
-            [255, 255, 255, 160], false, false, true, false, false,
+            [100, 116, 139, 225], false, false, true, false, false,
         );
         if media.duration_secs > 0 {
             fonts.draw_text_opts(
                 &mut pm, &fmt_time(media.duration_secs), cx + cw, py + 15.0, 10.0, false, true,
-                [255, 255, 255, 160], false, true, true, false, false,
+                [100, 116, 139, 225], false, true, true, false, false,
             );
         }
 
-        // Transport controls
         let mid_x = sx + sw * 0.5;
         let ctrl_y = py + 52.0;
         let controls = [
@@ -153,16 +147,13 @@ pub fn render_spotify(
             fill_circle(
                 &mut pm, bx, ctrl_y, rr,
                 if is_main {
-                    [255, 255, 255, if hover { 74 } else { 52 }]
+                    [15, 23, 42, if hover { 245 } else { 225 }]
                 } else {
-                    [255, 255, 255, if hover { 48 } else { 24 }]
+                    [255, 255, 255, if hover { 242 } else { 190 }]
                 },
             );
-            stroke_circle(
-                &mut pm, bx, ctrl_y, rr, 1.0,
-                [255, 255, 255, if is_main { 128 } else if hover { 92 } else { 54 }],
-            );
-            let col = [255, 255, 255, 248];
+            stroke_circle(&mut pm, bx, ctrl_y, rr, 1.0, [15, 23, 42, if is_main { 40 } else { 28 }]);
+            let col = if is_main { [255, 255, 255, 252] } else { [15, 23, 42, 235] };
             match id {
                 "media_prev" => draw_prev_icon(&mut pm, bx, ctrl_y, col),
                 "media_next" => draw_next_icon(&mut pm, bx, ctrl_y, col),
@@ -173,7 +164,7 @@ pub fn render_spotify(
         }
     }
 
-    draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 28.0);
+    draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 26.0);
     (pm, hitboxes)
 }
 

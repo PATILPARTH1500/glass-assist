@@ -95,14 +95,14 @@ pub fn draw_flame_icon(pm: &mut Pixmap, cx: f32, cy: f32) {
 
 pub fn draw_tile_checklist(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
     stroke_rounded_rect(pm, cx - 9.0, cy - 9.0, 18.0, 18.0, 4.5, 1.6, color);
-    draw_checkmark(pm, cx, cy + 0.2, 1.05, [74, 222, 128, 250]);
+    draw_checkmark(pm, cx, cy + 0.2, 1.05, [22, 163, 74, 255]);
 }
 
 pub fn draw_tile_spotify(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
     stroke_circle(pm, cx, cy, 9.5, 1.6, color);
-    draw_arc(pm, cx, cy + 4.0, 8.2, -PI * 0.72, PI * 0.44, 1.8, [74, 222, 128, 250]);
-    draw_arc(pm, cx, cy + 6.0, 7.2, -PI * 0.69, PI * 0.38, 1.6, [74, 222, 128, 235]);
-    draw_arc(pm, cx, cy + 8.0, 6.2, -PI * 0.65, PI * 0.30, 1.4, [74, 222, 128, 215]);
+    draw_arc(pm, cx, cy + 4.0, 8.2, -PI * 0.72, PI * 0.44, 1.8, [22, 163, 74, 255]);
+    draw_arc(pm, cx, cy + 6.0, 7.2, -PI * 0.69, PI * 0.38, 1.6, [22, 163, 74, 235]);
+    draw_arc(pm, cx, cy + 8.0, 6.2, -PI * 0.65, PI * 0.30, 1.4, [22, 163, 74, 215]);
 }
 
 pub fn draw_tile_iphone(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
@@ -114,15 +114,15 @@ pub fn draw_tile_iphone(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
 pub fn draw_tile_focus(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
     stroke_circle(pm, cx, cy + 1.0, 8.2, 1.6, color);
     draw_line(pm, cx - 2.5, cy - 9.2, cx + 2.5, cy - 9.2, 1.6, color);
-    draw_line(pm, cx, cy + 1.0, cx, cy - 3.6, 1.6, [96, 200, 255, 250]);
-    draw_line(pm, cx, cy + 1.0, cx + 3.4, cy + 2.6, 1.6, [96, 200, 255, 250]);
+    draw_line(pm, cx, cy + 1.0, cx, cy - 3.6, 1.6, [2, 132, 199, 255]);
+    draw_line(pm, cx, cy + 1.0, cx + 3.4, cy + 2.6, 1.6, [2, 132, 199, 255]);
 }
 
 pub fn draw_tile_controls(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
     draw_line(pm, cx - 8.5, cy - 4.0, cx + 8.5, cy - 4.0, 1.6, color);
-    fill_circle(pm, cx - 3.0, cy - 4.0, 2.7, [255, 255, 255, 245]);
+    fill_circle(pm, cx - 3.0, cy - 4.0, 2.7, [15, 23, 42, 235]);
     draw_line(pm, cx - 8.5, cy + 4.0, cx + 8.5, cy + 4.0, 1.6, color);
-    fill_circle(pm, cx + 3.2, cy + 4.0, 2.7, [96, 200, 255, 250]);
+    fill_circle(pm, cx + 3.2, cy + 4.0, 2.7, [2, 132, 199, 255]);
 }
 
 pub fn draw_tile_system(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {

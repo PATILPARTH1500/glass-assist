@@ -7,8 +7,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux,
-    ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, PropMode, VisualClass,
-    Visualid, Window, WindowClass,
+    ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, NotifyMode, PropMode,
+    VisualClass, Visualid, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -28,6 +28,10 @@ pub const BALL_WIN_W: i32 = BALL_D + BALL_GUTTER * 2; // 92
 pub const BALL_WIN_H: i32 = BALL_D + BALL_GUTTER * 2; // 92
 
 pub const HUB_GUTTER: i32 = 20;
+
+pub fn should_ignore_leave_mode(mode: NotifyMode) -> bool {
+    mode != NotifyMode::NORMAL
+}
 
 pub fn pick_closest_monitor(monitors: &[MonitorRect], x: i32, y: i32) -> MonitorRect {
     let mut best = monitors[0];
@@ -532,7 +536,10 @@ impl X11Manager {
                     });
                 }
                 Event::LeaveNotify(e) => {
-                    out.push(UiEvent::Leave { win: e.event });
+                    // Ignore synthetic Grab/Ungrab LeaveNotify fired by X11/Mutter on mouse click!
+                    if !should_ignore_leave_mode(e.mode) {
+                        out.push(UiEvent::Leave { win: e.event });
+                    }
                 }
                 Event::ButtonPress(e) => {
                     out.push(UiEvent::ButtonPress {
@@ -749,5 +756,12 @@ mod tests {
         let global_wa = MonitorRect { x: 0, y: 28, w: 3840, h: 1004 }; // 28px top bar + 48px bottom taskbar
         let clipped = intersect_workarea(mon, global_wa);
         assert_eq!(clipped, MonitorRect { x: 1920, y: 28, w: 1920, h: 1004 });
+    }
+
+    #[test]
+    fn test_leave_notify_ignores_grab_and_ungrab_on_click() {
+        assert!(should_ignore_leave_mode(NotifyMode::GRAB));
+        assert!(should_ignore_leave_mode(NotifyMode::UNGRAB));
+        assert!(!should_ignore_leave_mode(NotifyMode::NORMAL));
     }
 }

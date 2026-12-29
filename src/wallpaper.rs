@@ -48,14 +48,10 @@ impl WallpaperCache {
 
         let fitted = fit_to_target(&src, cache_w, cache_h, mode);
         let mut core = fitted.into_raw();
-        let mut rim = core.clone();
 
-        // 3-pass separable box blur approximates Gaussian blur smoothly in < 10 ms
-        box_blur_rgb(&mut core, cache_w as usize, cache_h as usize, 8);
-        enhance_rgb(&mut core, 1.65, 0.88, 1.06);
-
-        box_blur_rgb(&mut rim, cache_w as usize, cache_h as usize, 4);
-        enhance_rgb(&mut rim, 1.90, 1.16, 1.08);
+        // Smooth Gaussian-like blur for clean frosted white backdrop (no liquid refraction rim)
+        box_blur_rgb(&mut core, cache_w as usize, cache_h as usize, 10);
+        enhance_rgb(&mut core, 1.12, 1.05, 1.02);
 
         Self {
             mon_w,
@@ -63,7 +59,7 @@ impl WallpaperCache {
             cache_w,
             cache_h,
             core_rgb: core,
-            rim_rgb: rim,
+            rim_rgb: Vec::new(),
             source_key: None,
         }
     }
@@ -126,7 +122,7 @@ impl WallpaperCache {
 
     #[inline]
     pub fn sample_rim(&self, mx: f32, my: f32) -> Option<[u8; 3]> {
-        self.sample_buf(&self.rim_rgb, mx, my)
+        self.sample_buf(&self.core_rgb, mx, my)
     }
 
     #[inline]
