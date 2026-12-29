@@ -65,7 +65,8 @@ impl SystemSampler {
         Self { prev_cpu: prev }
     }
 
-    pub fn sample(&mut self) -> SystemSnapshot {
+    /// Pure `/proc` and `/sys` sample — zero subprocesses, safe for the main UI thread.
+    pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool) -> SystemSnapshot {
         let cpu_pct = if let Ok(raw) = fs::read_to_string("/proc/stat") {
             if let Some((tot, idle)) = parse_proc_stat_cpu(&raw) {
                 let pct = if let Some((pt, pi)) = self.prev_cpu {
@@ -94,7 +95,6 @@ impl SystemSampler {
 
         let battery_pct = read_battery_pct();
         let uptime_str = read_uptime_str();
-        let (volume_pct, muted) = read_volume();
 
         SystemSnapshot {
             cpu_pct,
@@ -102,8 +102,8 @@ impl SystemSampler {
             ram_total_gb,
             battery_pct,
             uptime_str,
-            volume_pct,
-            muted,
+            volume_pct: prev_vol,
+            muted: prev_muted,
         }
     }
 }
@@ -162,7 +162,7 @@ pub fn read_volume() -> (u8, bool) {
     (50, false)
 }
 
-pub async fn run_control_action(action: ControlAction) {
+pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
     match action {
         ControlAction::VolumeDelta(delta) => {
             let arg = if delta >= 0 {
@@ -170,22 +170,41 @@ pub async fn run_control_action(action: ControlAction) {
             } else {
                 format!("{}%-", -delta)
             };
-            let _ = Command::new("wpctl")
-                .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &arg])
-                .status();
+            tokio::task::spawn_blocking(move || {
+                let _ = Command::new("wpctl")
+                    .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &arg])
+                    .status();
+                read_volume()
+            })
+            .await
+            .ok()
         }
-        ControlAction::ToggleMute => {
+        ControlAction::ToggleMute => tokio::task::spawn_blocking(|| {
             let _ = Command::new("wpctl")
                 .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
                 .status();
-        }
+            read_volume()
+        })
+        .await
+        .ok(),
         ControlAction::LockScreen => {
-            let _ = Command::new("loginctl").arg("lock-session").spawn();
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = Command::new("loginctl").arg("lock-session").spawn();
+            })
+            .await;
+            None
         }
         ControlAction::ScreenshotPortal => {
             let _ = trigger_screenshot_portal().await;
+            None
         }
     }
+}
+
+pub async fn query_volume_async() -> (u8, bool) {
+    tokio::task::spawn_blocking(read_volume)
+        .await
+        .unwrap_or((50, false))
 }
 
 async fn trigger_screenshot_portal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

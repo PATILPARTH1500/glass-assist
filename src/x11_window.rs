@@ -29,6 +29,40 @@ pub const BALL_WIN_H: i32 = BALL_D + BALL_GUTTER * 2; // 92
 
 pub const HUB_GUTTER: i32 = 20;
 
+pub fn pick_closest_monitor(monitors: &[MonitorRect], x: i32, y: i32) -> MonitorRect {
+    let mut best = monitors[0];
+    let mut best_dist = i64::MAX;
+    for &m in monitors {
+        let cx = x.clamp(m.x, m.x + m.w - 1);
+        let cy = y.clamp(m.y, m.y + m.h - 1);
+        let dx = (x - cx) as i64;
+        let dy = (y - cy) as i64;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist {
+            best_dist = d2;
+            best = m;
+        }
+    }
+    best
+}
+
+pub fn intersect_workarea(mon: MonitorRect, global_wa: MonitorRect) -> MonitorRect {
+    let x1 = mon.x.max(global_wa.x);
+    let y1 = mon.y.max(global_wa.y);
+    let x2 = (mon.x + mon.w).min(global_wa.x + global_wa.w);
+    let y2 = (mon.y + mon.h).min(global_wa.y + global_wa.h);
+    if x2 > x1 + 200 && y2 > y1 + 200 {
+        MonitorRect {
+            x: x1,
+            y: y1,
+            w: x2 - x1,
+            h: y2 - y1,
+        }
+    } else {
+        mon
+    }
+}
+
 pub fn clamp_to_workarea(x: i32, y: i32, w: i32, h: i32, wa: MonitorRect) -> (i32, i32) {
     let min_x = wa.x - 10;
     let max_x = (wa.x + wa.w - w + 10).max(min_x);
@@ -85,6 +119,7 @@ struct Atoms {
     net_wm_state_hidden: Atom,
     net_wm_moveresize: Atom,
     net_wm_desktop: Atom,
+    net_workarea: Atom,
 }
 
 impl Atoms {
@@ -108,6 +143,7 @@ impl Atoms {
             net_wm_state_hidden: intern("_NET_WM_STATE_HIDDEN")?,
             net_wm_moveresize: intern("_NET_WM_MOVERESIZE")?,
             net_wm_desktop: intern("_NET_WM_DESKTOP")?,
+            net_workarea: intern("_NET_WORKAREA")?,
         })
     }
 }
@@ -147,7 +183,16 @@ impl X11Manager {
         conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual)?;
 
         let atoms = Atoms::intern_all(&conn)?;
-        let (monitors, primary_monitor) = query_monitors(&conn, root, screen.width_in_pixels as i32, screen.height_in_pixels as i32);
+        let (mut monitors, mut primary_monitor) = query_monitors(
+            &conn,
+            root,
+            screen.width_in_pixels as i32,
+            screen.height_in_pixels as i32,
+        );
+        if let Some(wa) = query_net_workarea(&conn, root, atoms.net_workarea) {
+            monitors = monitors.into_iter().map(|m| intersect_workarea(m, wa)).collect();
+            primary_monitor = intersect_workarea(primary_monitor, wa);
+        }
 
         Ok(Self {
             conn,
@@ -171,12 +216,10 @@ impl X11Manager {
     }
 
     pub fn monitor_for_point(&self, x: i32, y: i32) -> MonitorRect {
-        for m in &self.monitors {
-            if x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h {
-                return *m;
-            }
+        if self.monitors.is_empty() {
+            return self.primary_monitor;
         }
-        self.primary_monitor
+        pick_closest_monitor(&self.monitors, x, y)
     }
 
     pub fn create_window(
@@ -555,6 +598,25 @@ impl X11Manager {
     }
 }
 
+fn query_net_workarea(conn: &RustConnection, root: Window, atom: Atom) -> Option<MonitorRect> {
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    let vals: Vec<u32> = reply.value32()?.collect();
+    if vals.len() >= 4 && vals[2] > 200 && vals[3] > 200 {
+        Some(MonitorRect {
+            x: vals[0] as i32,
+            y: vals[1] as i32,
+            w: vals[2] as i32,
+            h: vals[3] as i32,
+        })
+    } else {
+        None
+    }
+}
+
 fn find_argb_visual(screen: &x11rb::protocol::xproto::Screen) -> Option<(u8, Visualid)> {
     for depth in &screen.allowed_depths {
         if depth.depth == 32 {
@@ -668,5 +730,24 @@ mod tests {
         );
         assert!(rx >= 1910 && rx + 404 <= 3850);
         assert!(ry >= -10 && ry + 520 <= 1090);
+    }
+
+    #[test]
+    fn test_monitor_for_point_picks_closest_monitor_at_edge() {
+        let mons = [
+            MonitorRect { x: 1920, y: 0, w: 1920, h: 1080 },
+            MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        ];
+        // Point slightly past bottom of left monitor (0, 1110) must pick left monitor, not jump to primary!
+        let picked = pick_closest_monitor(&mons, 46, 1110);
+        assert_eq!(picked, mons[1]);
+    }
+
+    #[test]
+    fn test_intersect_workarea_respects_panels() {
+        let mon = MonitorRect { x: 1920, y: 0, w: 1920, h: 1080 };
+        let global_wa = MonitorRect { x: 0, y: 28, w: 3840, h: 1004 }; // 28px top bar + 48px bottom taskbar
+        let clipped = intersect_workarea(mon, global_wa);
+        assert_eq!(clipped, MonitorRect { x: 1920, y: 28, w: 1920, h: 1004 });
     }
 }

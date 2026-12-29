@@ -10,7 +10,8 @@ use glass_assist::render::widgets::system::render_system;
 use glass_assist::render::widgets::widget_window_size;
 use glass_assist::services::ancs::{run_ancs_loop, AncsCommand, AncsSnapshot};
 use glass_assist::services::controls::{
-    run_control_action, send_desktop_notification, ControlAction, SystemSampler, SystemSnapshot,
+    query_volume_async, run_control_action, send_desktop_notification, ControlAction,
+    SystemSampler, SystemSnapshot,
 };
 use glass_assist::services::mpris::{run_mpris_loop, MediaCommand, MediaSnapshot};
 use glass_assist::services::tray::{run_tray_service, TrayEvent};
@@ -26,7 +27,8 @@ use glass_assist::x11_window::{
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::sync::mpsc as std_mpsc;
+use std::path::PathBuf;
+use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use x11rb::protocol::xproto::Window;
@@ -42,13 +44,14 @@ enum BgEvent {
     Media(MediaSnapshot),
     Ancs(AncsSnapshot),
     Tray(TrayEvent),
-    VolumeChanged,
+    Volume(u8, bool),
 }
 
 enum BgCommand {
     Media(MediaCommand),
     Ancs(AncsCommand),
     Control(ControlAction),
+    RefreshVolume,
     Notify(String, String),
 }
 
@@ -102,6 +105,13 @@ impl WakePipe {
         }
     }
 
+    fn wake(&self) {
+        let b = [1u8];
+        unsafe {
+            libc::write(self.write_fd, b.as_ptr() as *const _, 1);
+        }
+    }
+
     fn drain(&self) {
         let mut buf = [0u8; 64];
         loop {
@@ -119,13 +129,6 @@ impl Drop for WakePipe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
         }
-    }
-}
-
-fn wake_fd(fd: i32) {
-    let b = [1u8];
-    unsafe {
-        libc::write(fd, b.as_ptr() as *const _, 1);
     }
 }
 
@@ -149,6 +152,22 @@ fn hub_dims(mode: HubMode) -> (i32, i32, i32) {
             let (w, h) = widget_window_size(k);
             (w, h, HUB_GUTTER)
         }
+    }
+}
+
+fn toggle_autostart_file() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let path = PathBuf::from(&home).join(".config/autostart/glass-assist.desktop");
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=Glass Assist\nComment=Liquid Glass Assistive Ball\nExec={home}/.local/bin/glass-assist\nIcon={home}/.local/share/daily-glass-widget/icon.svg\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n"
+        );
+        let _ = std::fs::write(&path, content);
     }
 }
 
@@ -179,7 +198,7 @@ fn main() {
         x11.primary_monitor.h as u32,
     );
 
-    // Start cleanly as the single Assistive Ball (lowest boot RAM)
+    // Start cleanly as the single Assistive Ball
     let mut hub_mode = HubMode::Ball;
     let init_pos = state.ball_pos.unwrap_or_else(|| {
         let pm = x11.primary_monitor;
@@ -208,12 +227,11 @@ fn main() {
         }
     };
 
-    let wake = WakePipe::new();
-    let wake_write_fd = wake.write_fd;
+    let wake = Arc::new(WakePipe::new());
     let (bg_ev_tx, bg_ev_rx) = std_mpsc::channel::<BgEvent>();
     let (bg_cmd_tx, mut bg_cmd_rx) = tokio_mpsc::unbounded_channel::<BgCommand>();
 
-    // Spawn lightweight single-threaded Tokio runtime for D-Bus services (MPRIS, ANCS, Tray, Portals)
+    let wake_bg = Arc::clone(&wake);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -225,19 +243,21 @@ fn main() {
             let (tray_tx, mut tray_rx) = tokio_mpsc::unbounded_channel::<TrayEvent>();
 
             let ev_m = bg_ev_tx.clone();
+            let w_m = Arc::clone(&wake_bg);
             tokio::spawn(async move {
                 run_mpris_loop(mpris_cmd_rx, move |snap| {
                     let _ = ev_m.send(BgEvent::Media(snap));
-                    wake_fd(wake_write_fd);
+                    w_m.wake();
                 })
                 .await;
             });
 
             let ev_a = bg_ev_tx.clone();
+            let w_a = Arc::clone(&wake_bg);
             tokio::spawn(async move {
                 run_ancs_loop(ancs_cmd_rx, move |snap| {
                     let _ = ev_a.send(BgEvent::Ancs(snap));
-                    wake_fd(wake_write_fd);
+                    w_a.wake();
                 })
                 .await;
             });
@@ -247,11 +267,21 @@ fn main() {
             });
 
             let ev_t = bg_ev_tx.clone();
+            let w_t = Arc::clone(&wake_bg);
             tokio::spawn(async move {
                 while let Some(te) = tray_rx.recv().await {
                     let _ = ev_t.send(BgEvent::Tray(te));
-                    wake_fd(wake_write_fd);
+                    w_t.wake();
                 }
+            });
+
+            // Initial non-blocking volume query
+            let ev_v0 = bg_ev_tx.clone();
+            let w_v0 = Arc::clone(&wake_bg);
+            tokio::spawn(async move {
+                let (vol, muted) = query_volume_async().await;
+                let _ = ev_v0.send(BgEvent::Volume(vol, muted));
+                w_v0.wake();
             });
 
             while let Some(cmd) = bg_cmd_rx.recv().await {
@@ -264,10 +294,21 @@ fn main() {
                     }
                     BgCommand::Control(ca) => {
                         let ev_c = bg_ev_tx.clone();
+                        let w_c = Arc::clone(&wake_bg);
                         tokio::spawn(async move {
-                            run_control_action(ca).await;
-                            let _ = ev_c.send(BgEvent::VolumeChanged);
-                            wake_fd(wake_write_fd);
+                            if let Some((vol, muted)) = run_control_action(ca).await {
+                                let _ = ev_c.send(BgEvent::Volume(vol, muted));
+                                w_c.wake();
+                            }
+                        });
+                    }
+                    BgCommand::RefreshVolume => {
+                        let ev_v = bg_ev_tx.clone();
+                        let w_v = Arc::clone(&wake_bg);
+                        tokio::spawn(async move {
+                            let (vol, muted) = query_volume_async().await;
+                            let _ = ev_v.send(BgEvent::Volume(vol, muted));
+                            w_v.wake();
                         });
                     }
                     BgCommand::Notify(title, body) => {
@@ -283,33 +324,35 @@ fn main() {
     let mut media = MediaSnapshot::default();
     let mut ancs = AncsSnapshot::default();
     let mut sys_sampler = SystemSampler::new();
-    let mut sys_snap: SystemSnapshot = sys_sampler.sample();
+    let mut sys_snap: SystemSnapshot = sys_sampler.sample_proc(50, false);
     let mut focus_timer = FocusTimerState::default();
 
     let mut ui_states: HashMap<Window, WindowUiState> = HashMap::new();
     ui_states.insert(hub_win, WindowUiState::new());
-
-    // Popped-out separate floating widget windows: Window -> WidgetKind
     let mut popouts: HashMap<Window, WidgetKind> = HashMap::new();
 
-    // Ball click-vs-drag state
+    // Preserved ball anchor so edge-clamped expansions ALWAYS return to exact ball coordinates
+    let mut ball_anchor_pos: Option<WindowPos> = Some(WindowPos { x: ix, y: iy });
+    let mut expanded_dragged = false;
+
     let mut ball_press_root: Option<(i32, i32)> = None;
     let mut ball_drag_started = false;
 
-    // Two-step reset timer + post-transition zero-drift settle
     let mut reset_confirm_until: Option<Instant> = None;
     let mut pending_move_assert: Option<(Instant, Window, i32, i32)> = None;
-    let mut last_focus_tick = Instant::now();
     let mut last_sys_sample = Instant::now();
     let mut last_day_key = today_key();
     let mut last_wp_check = Instant::now();
     let mut dirty_windows: Vec<Window> = vec![hub_win];
+    let mut should_quit = false;
 
     let mut transition_hub = |x11: &mut X11Manager,
                               state: &mut AppState,
                               ui_states: &mut HashMap<Window, WindowUiState>,
                               hub_mode: &mut HubMode,
                               next_mode: HubMode,
+                              ball_anchor_pos: &mut Option<WindowPos>,
+                              expanded_dragged: &mut bool,
                               pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
                               dirty: &mut Vec<Window>| {
         if *hub_mode == next_mode {
@@ -317,27 +360,35 @@ fn main() {
         }
         let (cur_w, _cur_h, cur_gutter) = hub_dims(*hub_mode);
         let (next_w, next_h, next_gutter) = hub_dims(next_mode);
-        let (cur_x, cur_y) = x11
-            .query_window_pos(hub_win)
-            .unwrap_or_else(|| {
-                let p = state.ball_pos.unwrap_or(WindowPos { x: 100, y: 100 });
-                (p.x, p.y)
-            });
+        let (cur_x, cur_y) = x11.query_window_pos(hub_win).unwrap_or_else(|| {
+            let p = state.ball_pos.unwrap_or(WindowPos { x: 100, y: 100 });
+            (p.x, p.y)
+        });
+
+        // Save exact ball anchor when expanding from Ball
+        if *hub_mode == HubMode::Ball {
+            *ball_anchor_pos = Some(WindowPos { x: cur_x, y: cur_y });
+            *expanded_dragged = false;
+        }
+
         let mon = x11.monitor_for_point(cur_x + cur_w / 2, cur_y + 40);
-        let (nx, ny) = compute_transition_pos(
-            cur_x,
-            cur_y,
-            cur_w,
-            cur_gutter,
-            next_w,
-            next_h,
-            next_gutter,
-            mon,
-        );
+        let (nx, ny) = if next_mode == HubMode::Ball && !*expanded_dragged {
+            // Exact zero-drift restore to saved ball anchor even after edge-clamped expansion!
+            if let Some(anchor) = *ball_anchor_pos {
+                let amon = x11.monitor_for_point(anchor.x + BALL_WIN_W / 2, anchor.y + BALL_WIN_H / 2);
+                clamp_to_workarea(anchor.x, anchor.y, BALL_WIN_W, BALL_WIN_H, amon)
+            } else {
+                compute_transition_pos(cur_x, cur_y, cur_w, cur_gutter, next_w, next_h, next_gutter, mon)
+            }
+        } else {
+            compute_transition_pos(cur_x, cur_y, cur_w, cur_gutter, next_w, next_h, next_gutter, mon)
+        };
 
         let shrink_first = next_w < cur_w;
         *hub_mode = next_mode;
         if next_mode == HubMode::Ball {
+            *ball_anchor_pos = Some(WindowPos { x: nx, y: ny });
+            *expanded_dragged = false;
             state.ball_pos = Some(WindowPos { x: nx, y: ny });
             let _ = state.save_atomic(&config_path);
         }
@@ -354,7 +405,7 @@ fn main() {
         }
     };
 
-    loop {
+    while !should_quit {
         // 1. Render all dirty windows
         for win in dirty_windows.drain(..) {
             let Some(mw) = x11.windows.get(&win) else {
@@ -407,42 +458,16 @@ fn main() {
                         },
                     ),
                     HubMode::Widget(kind) => render_widget_kind(
-                        kind,
-                        false,
-                        &fonts,
-                        &wp,
-                        &state,
-                        &media,
-                        &ancs,
-                        &sys_snap,
-                        &focus_timer,
-                        reset_confirm_until.is_some(),
-                        u.scroll_idx,
-                        hover_ref,
-                        press_ref,
-                        u.pointer,
-                        win_rel_x,
-                        win_rel_y,
+                        kind, false, &fonts, &wp, &state, &media, &ancs, &sys_snap, &focus_timer,
+                        reset_confirm_until.is_some(), u.scroll_idx, hover_ref, press_ref,
+                        u.pointer, win_rel_x, win_rel_y,
                     ),
                 }
             } else if let Some(&kind) = popouts.get(&win) {
                 render_widget_kind(
-                    kind,
-                    true,
-                    &fonts,
-                    &wp,
-                    &state,
-                    &media,
-                    &ancs,
-                    &sys_snap,
-                    &focus_timer,
-                    reset_confirm_until.is_some(),
-                    u.scroll_idx,
-                    hover_ref,
-                    press_ref,
-                    u.pointer,
-                    win_rel_x,
-                    win_rel_y,
+                    kind, true, &fonts, &wp, &state, &media, &ancs, &sys_snap, &focus_timer,
+                    reset_confirm_until.is_some(), u.scroll_idx, hover_ref, press_ref,
+                    u.pointer, win_rel_x, win_rel_y,
                 )
             } else {
                 continue;
@@ -452,10 +477,9 @@ fn main() {
             x11.blit_pixmap(win, &pm);
         }
 
-        // 2. Compute optimal poll timeout (0.0% idle CPU!)
+        // 2. Compute optimal poll timeout (0.0% idle CPU)
         let sys_visible = hub_mode == HubMode::Widget(WidgetKind::System)
-            || hub_mode == HubMode::Widget(WidgetKind::Controls)
-            || popouts.values().any(|k| *k == WidgetKind::System || *k == WidgetKind::Controls);
+            || popouts.values().any(|k| *k == WidgetKind::System);
 
         let timeout_ms: i32 = if let Some((when, _, _, _)) = pending_move_assert {
             when.saturating_duration_since(Instant::now())
@@ -505,22 +529,24 @@ fn main() {
             }
         }
 
-        if focus_timer.running && now.duration_since(last_focus_tick) >= Duration::from_secs(1) {
-            last_focus_tick = now;
-            if let Some(mins) = focus_timer.tick_one_sec() {
+        if focus_timer.running {
+            let prev_rem = focus_timer.remaining_secs;
+            if let Some(mins) = focus_timer.sync_at(now) {
                 state.credit_study_minutes(mins);
                 let _ = state.save_atomic(&config_path);
                 let _ = bg_cmd_tx.send(BgCommand::Notify(
                     "Focus Session Complete".into(),
                     format!("Added {mins}m to your daily Study Session goal."),
                 ));
+                mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+            } else if focus_timer.remaining_secs != prev_rem {
+                mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
             }
-            mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
         }
 
         if sys_visible && now.duration_since(last_sys_sample) >= Duration::from_secs(2) {
             last_sys_sample = now;
-            sys_snap = sys_sampler.sample();
+            sys_snap = sys_sampler.sample_proc(sys_snap.volume_pct, sys_snap.muted);
             mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
         }
 
@@ -550,8 +576,9 @@ fn main() {
                     ancs = snap;
                     mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                 }
-                BgEvent::VolumeChanged => {
-                    sys_snap = sys_sampler.sample();
+                BgEvent::Volume(vol, muted) => {
+                    sys_snap.volume_pct = vol;
+                    sys_snap.muted = muted;
                     mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                 }
                 BgEvent::Tray(TrayEvent::ToggleMenu) => {
@@ -561,14 +588,25 @@ fn main() {
                         HubMode::Ball
                     };
                     transition_hub(
-                        &mut x11,
-                        &mut state,
-                        &mut ui_states,
-                        &mut hub_mode,
-                        next,
-                        &mut pending_move_assert,
-                        &mut dirty_windows,
+                        &mut x11, &mut state, &mut ui_states, &mut hub_mode, next,
+                        &mut ball_anchor_pos, &mut expanded_dragged,
+                        &mut pending_move_assert, &mut dirty_windows,
                     );
+                }
+                BgEvent::Tray(TrayEvent::TogglePin) => {
+                    state.pin_mode = if state.pin_mode == PinMode::Top {
+                        PinMode::Desktop
+                    } else {
+                        PinMode::Top
+                    };
+                    let _ = state.save_atomic(&config_path);
+                    x11.set_pin_mode(hub_win, state.pin_mode);
+                    mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                }
+                BgEvent::Tray(TrayEvent::ToggleLock) => {
+                    state.locked = !state.locked;
+                    let _ = state.save_atomic(&config_path);
+                    mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                 }
                 BgEvent::Tray(TrayEvent::ResetPosition) => {
                     let pm = x11.primary_monitor;
@@ -577,10 +615,19 @@ fn main() {
                     let ry = pm.y + 36;
                     x11.move_window(hub_win, rx, ry);
                     if hub_mode == HubMode::Ball {
+                        ball_anchor_pos = Some(WindowPos { x: rx, y: ry });
                         state.ball_pos = Some(WindowPos { x: rx, y: ry });
                         let _ = state.save_atomic(&config_path);
+                    } else {
+                        expanded_dragged = true;
                     }
                     mark_dirty(&mut dirty_windows, hub_win);
+                }
+                BgEvent::Tray(TrayEvent::ToggleAutostart) => {
+                    toggle_autostart_file();
+                }
+                BgEvent::Tray(TrayEvent::Quit) => {
+                    should_quit = true;
                 }
             }
         }
@@ -593,9 +640,12 @@ fn main() {
                     if pending_move_assert.is_none() {
                         if win == hub_win && hub_mode == HubMode::Ball {
                             if state.ball_pos != Some(WindowPos { x, y }) {
+                                ball_anchor_pos = Some(WindowPos { x, y });
                                 state.ball_pos = Some(WindowPos { x, y });
                                 let _ = state.save_atomic(&config_path);
                             }
+                        } else if win == hub_win && hub_mode != HubMode::Ball {
+                            expanded_dragged = true;
                         } else if let Some(&kind) = popouts.get(&win) {
                             let key = kind.key().to_string();
                             if state.popout_positions.get(&key) != Some(&WindowPos { x, y }) {
@@ -656,13 +706,9 @@ fn main() {
                 UiEvent::KeyEscape { win } => {
                     if win == hub_win && hub_mode != HubMode::Ball {
                         transition_hub(
-                            &mut x11,
-                            &mut state,
-                            &mut ui_states,
-                            &mut hub_mode,
-                            HubMode::Ball,
-                            &mut pending_move_assert,
-                            &mut dirty_windows,
+                            &mut x11, &mut state, &mut ui_states, &mut hub_mode, HubMode::Ball,
+                            &mut ball_anchor_pos, &mut expanded_dragged,
+                            &mut pending_move_assert, &mut dirty_windows,
                         );
                     } else if popouts.remove(&win).is_some() {
                         ui_states.remove(&win);
@@ -684,7 +730,6 @@ fn main() {
                     root_y,
                     ..
                 } => {
-                    // Mouse wheel scroll for iPhone notifications list
                     if button == 4 || button == 5 {
                         let is_iphone = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Iphone))
                             || popouts.get(&win) == Some(&WidgetKind::Iphone);
@@ -742,13 +787,9 @@ fn main() {
                         }
                         if was_pressed && !was_drag {
                             transition_hub(
-                                &mut x11,
-                                &mut state,
-                                &mut ui_states,
-                                &mut hub_mode,
-                                HubMode::Menu,
-                                &mut pending_move_assert,
-                                &mut dirty_windows,
+                                &mut x11, &mut state, &mut ui_states, &mut hub_mode, HubMode::Menu,
+                                &mut ball_anchor_pos, &mut expanded_dragged,
+                                &mut pending_move_assert, &mut dirty_windows,
                             );
                         } else {
                             mark_dirty(&mut dirty_windows, win);
@@ -775,12 +816,13 @@ fn main() {
                             &mut ui_states,
                             &mut popouts,
                             &mut focus_timer,
-                            &mut last_focus_tick,
                             &mut sys_sampler,
                             &mut sys_snap,
                             &mut reset_confirm_until,
                             &bg_cmd_tx,
                             &mut transition_hub,
+                            &mut ball_anchor_pos,
+                            &mut expanded_dragged,
                             &mut pending_move_assert,
                             &mut dirty_windows,
                         );
@@ -844,12 +886,13 @@ fn handle_action<F>(
     ui_states: &mut HashMap<Window, WindowUiState>,
     popouts: &mut HashMap<Window, WidgetKind>,
     focus_timer: &mut FocusTimerState,
-    last_focus_tick: &mut Instant,
     sys_sampler: &mut SystemSampler,
     sys_snap: &mut SystemSnapshot,
     reset_confirm_until: &mut Option<Instant>,
     bg_cmd_tx: &tokio_mpsc::UnboundedSender<BgCommand>,
     transition_hub: &mut F,
+    ball_anchor_pos: &mut Option<WindowPos>,
+    expanded_dragged: &mut bool,
     pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
     dirty: &mut Vec<Window>,
 ) where
@@ -859,16 +902,24 @@ fn handle_action<F>(
         &mut HashMap<Window, WindowUiState>,
         &mut HubMode,
         HubMode,
+        &mut Option<WindowPos>,
+        &mut bool,
         &mut Option<(Instant, Window, i32, i32)>,
         &mut Vec<Window>,
     ),
 {
     match action {
         "collapse_btn" | "collapse_home" if win == hub_win => {
-            transition_hub(x11, state, ui_states, hub_mode, HubMode::Ball, pending_move_assert, dirty);
+            transition_hub(
+                x11, state, ui_states, hub_mode, HubMode::Ball,
+                ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+            );
         }
         "back_menu" if win == hub_win => {
-            transition_hub(x11, state, ui_states, hub_mode, HubMode::Menu, pending_move_assert, dirty);
+            transition_hub(
+                x11, state, ui_states, hub_mode, HubMode::Menu,
+                ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+            );
         }
         "close_popout" if win != hub_win => {
             if popouts.remove(&win).is_some() {
@@ -878,7 +929,6 @@ fn handle_action<F>(
         }
         "popout_btn" if win == hub_win => {
             if let HubMode::Widget(kind) = *hub_mode {
-                // Avoid duplicate pop-out window for the same widget
                 if !popouts.values().any(|k| *k == kind) {
                     let (pw, ph) = widget_window_size(kind);
                     let default_pos = {
@@ -909,7 +959,10 @@ fn handle_action<F>(
                         mark_dirty(dirty, pwin);
                     }
                 }
-                transition_hub(x11, state, ui_states, hub_mode, HubMode::Ball, pending_move_assert, dirty);
+                transition_hub(
+                    x11, state, ui_states, hub_mode, HubMode::Ball,
+                    ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+                );
             }
         }
         "pin_btn" => {
@@ -965,11 +1018,13 @@ fn handle_action<F>(
             let _ = bg_cmd_tx.send(BgCommand::Media(MediaCommand::OpenSpotify));
         }
         "ancs_clear" => {
+            if let Some(u) = ui_states.get_mut(&win) {
+                u.scroll_idx = 0;
+            }
             let _ = bg_cmd_tx.send(BgCommand::Ancs(AncsCommand::ClearLocal));
         }
         "focus_toggle" => {
             focus_timer.toggle_run();
-            *last_focus_tick = Instant::now();
             mark_all_dirty(dirty, hub_win, popouts);
         }
         "focus_reset" => {
@@ -994,20 +1049,18 @@ fn handle_action<F>(
         other => {
             if let Some(k) = other.strip_prefix("open:") {
                 if let Some(kind) = WidgetKind::ALL.iter().copied().find(|wk| wk.key() == k) {
-                    if kind == WidgetKind::System || kind == WidgetKind::Controls {
-                        *sys_snap = sys_sampler.sample();
+                    if kind == WidgetKind::System {
+                        *sys_snap = sys_sampler.sample_proc(sys_snap.volume_pct, sys_snap.muted);
+                    }
+                    if kind == WidgetKind::Controls {
+                        let _ = bg_cmd_tx.send(BgCommand::RefreshVolume);
                     }
                     if kind == WidgetKind::Iphone {
                         let _ = bg_cmd_tx.send(BgCommand::Ancs(AncsCommand::MarkAllRead));
                     }
                     transition_hub(
-                        x11,
-                        state,
-                        ui_states,
-                        hub_mode,
-                        HubMode::Widget(kind),
-                        pending_move_assert,
-                        dirty,
+                        x11, state, ui_states, hub_mode, HubMode::Widget(kind),
+                        ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
                     );
                 }
             } else if let Some(tid) = other.strip_prefix("task_row:") {

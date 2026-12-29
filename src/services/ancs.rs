@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use zbus::fdo::PropertiesProxy;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection, Proxy};
 
@@ -10,6 +11,9 @@ pub const ANCS_SERVICE_UUID: &str = "7905f431-b5ce-4e99-a40f-4b1e122d00d0";
 pub const ANCS_NOTIF_SOURCE_UUID: &str = "9fbf120d-6301-42d9-8c58-25e699a21dbd";
 pub const ANCS_CONTROL_POINT_UUID: &str = "69d1d8f3-45e1-49a8-9821-9bbdfdaad9d9";
 pub const ANCS_DATA_SOURCE_UUID: &str = "22eac6e9-29d6-45df-931d-68728301064b";
+
+const REQUESTED_ATTR_COUNT: usize = 4; // AppID(0), Title(1), Subtitle(2), Message(3)
+const MAX_REASM_BUF: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AncsEvent {
@@ -93,16 +97,77 @@ pub fn parse_data_source(bytes: &[u8]) -> Option<(u32, Vec<(u8, String)>)> {
         let len = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
         pos += 3;
         if pos + len > bytes.len() {
-            // Partial / truncated final attribute — take available UTF-8 slice safely
-            let val = String::from_utf8_lossy(&bytes[pos..]).into_owned();
-            attrs.push((attr_id, val));
-            break;
+            return None; // Incomplete packet — caller must wait for remaining fragments
         }
         let val = String::from_utf8_lossy(&bytes[pos..pos + len]).into_owned();
         attrs.push((attr_id, val));
         pos += len;
     }
+    if pos != bytes.len() {
+        return None;
+    }
     Some((uid, attrs))
+}
+
+/// Reassembles fragmented BLE MTU Data Source notifications until all 4 requested attributes arrive.
+pub struct AncsReassembler {
+    buf: Vec<u8>,
+    expected_attrs: usize,
+}
+
+impl AncsReassembler {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(512),
+            expected_attrs: REQUESTED_ATTR_COUNT,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Option<(u32, Vec<(u8, String)>)> {
+        if chunk.is_empty() {
+            return None;
+        }
+        if self.buf.is_empty() && chunk[0] != 0 {
+            return None;
+        }
+        if self.buf.len() + chunk.len() > MAX_REASM_BUF {
+            self.buf.clear();
+            if chunk[0] != 0 {
+                return None;
+            }
+        }
+        self.buf.extend_from_slice(chunk);
+
+        if self.buf.len() < 5 {
+            return None;
+        }
+        let uid = u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+        let mut pos = 5usize;
+        let mut attrs = Vec::with_capacity(self.expected_attrs);
+
+        for _ in 0..self.expected_attrs {
+            if pos + 3 > self.buf.len() {
+                return None; // Need more chunks for header
+            }
+            let attr_id = self.buf[pos];
+            let len = u16::from_le_bytes([self.buf[pos + 1], self.buf[pos + 2]]) as usize;
+            pos += 3;
+            if pos + len > self.buf.len() {
+                return None; // Need more chunks for payload
+            }
+            let val = String::from_utf8_lossy(&self.buf[pos..pos + len]).into_owned();
+            attrs.push((attr_id, val));
+            pos += len;
+        }
+
+        // Consume parsed frame (preserve any trailing bytes of a pipelined next frame)
+        self.buf.drain(..pos);
+        Some((uid, attrs))
+    }
 }
 
 pub fn friendly_ios_app_name(bundle_id: &str) -> String {
@@ -142,7 +207,7 @@ impl AncsAdvertisement {
         "peripheral".into()
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "SolicitUUIDs")]
     fn solicit_uuids(&self) -> Vec<String> {
         vec![ANCS_SERVICE_UUID.to_uppercase()]
     }
@@ -174,10 +239,9 @@ pub async fn run_ancs_loop(
         return;
     };
 
-    // Export and register BLE ANCS solicitation advertisement on hci0 (best-effort, no sudo needed)
     let adv_path = "/dev/parth/glass_assist/ancs_adv";
     let _ = conn.object_server().at(adv_path, AncsAdvertisement).await;
-    register_ancs_advertisement(&conn, adv_path).await;
+    let mut adv_registered = register_ancs_advertisement(&conn, adv_path).await;
 
     let mut feed: VecDeque<PhoneNotification> = VecDeque::new();
     let mut pending_unread: HashMap<u32, bool> = HashMap::new();
@@ -188,15 +252,11 @@ pub async fn run_ancs_loop(
     });
 
     loop {
-        // Scan for a connected Bluetooth device exposing Apple ANCS GATT characteristics
-        if let Some(dev) = find_ancs_device(&conn).await {
-            on_update(AncsSnapshot {
-                status: AncsStatus::Connected {
-                    device_name: dev.device_name.clone(),
-                },
-                notifications: feed.iter().cloned().collect(),
-            });
+        if !adv_registered {
+            adv_registered = register_ancs_advertisement(&conn, adv_path).await;
+        }
 
+        if let Some(dev) = find_ancs_device(&conn).await {
             let disconnected = attach_and_listen(
                 &conn,
                 &dev,
@@ -208,6 +268,7 @@ pub async fn run_ancs_loop(
             .await;
 
             if disconnected {
+                adv_registered = false; // Re-verify/re-register advertisement after disconnect
                 on_update(AncsSnapshot {
                     status: AncsStatus::Advertising,
                     notifications: feed.iter().cloned().collect(),
@@ -215,7 +276,6 @@ pub async fn run_ancs_loop(
             }
         }
 
-        // Drain commands while waiting before next BlueZ scan
         let sleep = tokio::time::sleep(Duration::from_secs(3));
         tokio::pin!(sleep);
         loop {
@@ -233,20 +293,58 @@ pub async fn run_ancs_loop(
     }
 }
 
-async fn register_ancs_advertisement(conn: &Connection, adv_path: &str) {
+async fn find_advertising_adapter(conn: &Connection) -> Option<String> {
+    let om = Proxy::new(conn, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
+        .await
+        .ok()?;
+    let objs: ManagedObjects = om.call("GetManagedObjects", &()).await.ok()?;
+    for (path, ifaces) in &objs {
+        if ifaces.contains_key("org.bluez.LEAdvertisingManager1") {
+            let powered = ifaces
+                .get("org.bluez.Adapter1")
+                .and_then(|p| p.get("Powered"))
+                .and_then(|v| match &**v {
+                    Value::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(true);
+            if powered {
+                return Some(path.as_str().to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn register_ancs_advertisement(conn: &Connection, adv_path: &str) -> bool {
+    let adapter = find_advertising_adapter(conn)
+        .await
+        .unwrap_or_else(|| "/org/bluez/hci0".into());
     let Ok(proxy) = Proxy::new(
         conn,
         "org.bluez",
-        "/org/bluez/hci0",
+        adapter.as_str(),
         "org.bluez.LEAdvertisingManager1",
     )
     .await
     else {
-        return;
+        return false;
     };
     let opts: HashMap<&str, Value<'_>> = HashMap::new();
-    if let Ok(op) = ObjectPath::try_from(adv_path) {
-        let _: Result<(), _> = proxy.call("RegisterAdvertisement", &(op, opts)).await;
+    let Ok(op) = ObjectPath::try_from(adv_path) else {
+        return false;
+    };
+    match proxy.call::<_, _, ()>("RegisterAdvertisement", &(op, opts)).await {
+        Ok(()) => true,
+        Err(e) => {
+            let s = e.to_string();
+            if s.contains("AlreadyExists") {
+                true
+            } else {
+                eprintln!("[glass-assist] BlueZ ANCS advertisement registration failed: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -280,7 +378,6 @@ async fn find_ancs_device(conn: &Connection) -> Option<AncsDevicePaths> {
         }
     }
 
-    // Group ANCS characteristics by parent device prefix
     let mut by_dev: HashMap<String, (Option<String>, Option<String>, Option<String>)> =
         HashMap::new();
 
@@ -295,8 +392,9 @@ async fn find_ancs_device(conn: &Connection) -> Option<AncsDevicePaths> {
             continue;
         };
         let pstr = path.as_str();
-        let Some((dev_path, _)) = device_names.iter().find(|(dp, _)| pstr.starts_with(dp.as_str()))
-        else {
+        let Some((dev_path, _)) = device_names.iter().find(|(dp, _)| {
+            pstr.starts_with(dp.as_str()) && pstr.as_bytes().get(dp.len()) == Some(&b'/')
+        }) else {
             continue;
         };
         let entry = by_dev.entry(dev_path.clone()).or_default();
@@ -326,6 +424,21 @@ async fn find_ancs_device(conn: &Connection) -> Option<AncsDevicePaths> {
     None
 }
 
+fn extract_value_bytes(changed: &HashMap<&str, Value<'_>>) -> Option<Vec<u8>> {
+    match changed.get("Value")? {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr.iter() {
+                if let Value::U8(b) = item {
+                    out.push(*b);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 async fn attach_and_listen(
     conn: &Connection,
     dev: &AncsDevicePaths,
@@ -344,79 +457,128 @@ async fn attach_and_listen(
         return true;
     };
 
-    let mut ds_stream = ds_proxy.receive_property_changed::<Vec<u8>>("Value").await;
-    let mut ns_stream = ns_proxy.receive_property_changed::<Vec<u8>>("Value").await;
+    // Queued D-Bus PropertiesChanged signal streams (never coalesces/drops back-to-back GATT packets!)
+    let Ok(ds_props) = PropertiesProxy::builder(conn)
+        .destination("org.bluez")
+        .ok()
+        .and_then(|b| b.path(dev.data_src.as_str()).ok())
+        .unwrap()
+        .build()
+        .await
+    else {
+        return true;
+    };
+    let Ok(ns_props) = PropertiesProxy::builder(conn)
+        .destination("org.bluez")
+        .ok()
+        .and_then(|b| b.path(dev.notif_src.as_str()).ok())
+        .unwrap()
+        .build()
+        .await
+    else {
+        return true;
+    };
 
-    let _: Result<(), _> = ds_proxy.call("StartNotify", &()).await;
-    let _: Result<(), _> = ns_proxy.call("StartNotify", &()).await;
+    let Ok(mut ds_stream) = ds_props.receive_properties_changed().await else {
+        return true;
+    };
+    let Ok(mut ns_stream) = ns_props.receive_properties_changed().await else {
+        return true;
+    };
 
+    if let Err(e) = ds_proxy.call::<_, _, ()>("StartNotify", &()).await {
+        eprintln!("[glass-assist] ANCS Data Source StartNotify failed: {e}");
+        return true;
+    }
+    if let Err(e) = ns_proxy.call::<_, _, ()>("StartNotify", &()).await {
+        eprintln!("[glass-assist] ANCS Notification Source StartNotify failed: {e}");
+        return true;
+    }
+
+    on_update(AncsSnapshot {
+        status: AncsStatus::Connected {
+            device_name: dev.device_name.clone(),
+        },
+        notifications: feed.iter().cloned().collect(),
+    });
+
+    let mut reasm = AncsReassembler::new();
     let mut health_tick = tokio::time::interval(Duration::from_secs(5));
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
-            Some(change) = ns_stream.next() => {
-                if let Ok(bytes) = change.get().await {
-                    if let Some(ev) = parse_notification_source(&bytes) {
-                        if ev.event_id == 2 {
-                            // Removed on iPhone
-                            feed.retain(|n| n.uid != ev.uid);
-                            on_update(AncsSnapshot {
-                                status: AncsStatus::Connected { device_name: dev.device_name.clone() },
-                                notifications: feed.iter().cloned().collect(),
-                            });
-                        } else if ev.event_id == 0 || ev.event_id == 1 {
-                            pending_unread.insert(ev.uid, !ev.is_preexisting());
-                            // Request AppID (0), Title (1, max 64), Subtitle (2, max 48), Message (3, max 160)
-                            let mut req = Vec::with_capacity(16);
-                            req.push(0u8); // CommandIDGetNotificationAttributes
-                            req.extend_from_slice(&ev.uid.to_le_bytes());
-                            req.push(0u8); // AppIdentifier (no max len)
-                            req.push(1u8); req.extend_from_slice(&64u16.to_le_bytes());
-                            req.push(2u8); req.extend_from_slice(&48u16.to_le_bytes());
-                            req.push(3u8); req.extend_from_slice(&160u16.to_le_bytes());
-                            let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                            let _: Result<(), _> = cp_proxy.call("WriteValue", &(req, opts)).await;
+            Some(sig) = ns_stream.next() => {
+                if let Ok(args) = sig.args() {
+                    if let Some(bytes) = extract_value_bytes(&args.changed_properties) {
+                        if let Some(ev) = parse_notification_source(&bytes) {
+                            if ev.event_id == 2 {
+                                pending_unread.remove(&ev.uid);
+                                feed.retain(|n| n.uid != ev.uid);
+                                on_update(AncsSnapshot {
+                                    status: AncsStatus::Connected { device_name: dev.device_name.clone() },
+                                    notifications: feed.iter().cloned().collect(),
+                                });
+                            } else if ev.event_id == 0 || ev.event_id == 1 {
+                                if pending_unread.len() > 200 {
+                                    pending_unread.clear();
+                                }
+                                pending_unread.insert(ev.uid, !ev.is_preexisting());
+                                let mut req = Vec::with_capacity(16);
+                                req.push(0u8); // CommandIDGetNotificationAttributes
+                                req.extend_from_slice(&ev.uid.to_le_bytes());
+                                req.push(0u8); // AppIdentifier
+                                req.push(1u8); req.extend_from_slice(&64u16.to_le_bytes());
+                                req.push(2u8); req.extend_from_slice(&48u16.to_le_bytes());
+                                req.push(3u8); req.extend_from_slice(&160u16.to_le_bytes());
+                                let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                                opts.insert("type", Value::Str("request".into()));
+                                if let Err(e) = cp_proxy.call::<_, _, ()>("WriteValue", &(req, opts)).await {
+                                    eprintln!("[glass-assist] ANCS Control Point write failed: {e}");
+                                }
+                            }
                         }
                     }
                 }
             }
-            Some(change) = ds_stream.next() => {
-                if let Ok(bytes) = change.get().await {
-                    if let Some((uid, attrs)) = parse_data_source(&bytes) {
-                        let mut app_id = String::new();
-                        let mut title = String::new();
-                        let mut subtitle = String::new();
-                        let mut message = String::new();
-                        for (aid, val) in attrs {
-                            match aid {
-                                0 => app_id = val,
-                                1 => title = val,
-                                2 => subtitle = val,
-                                3 => message = val,
-                                _ => {}
+            Some(sig) = ds_stream.next() => {
+                if let Ok(args) = sig.args() {
+                    if let Some(bytes) = extract_value_bytes(&args.changed_properties) {
+                        if let Some((uid, attrs)) = reasm.push_chunk(&bytes) {
+                            let mut app_id = String::new();
+                            let mut title = String::new();
+                            let mut subtitle = String::new();
+                            let mut message = String::new();
+                            for (aid, val) in attrs {
+                                match aid {
+                                    0 => app_id = val,
+                                    1 => title = val,
+                                    2 => subtitle = val,
+                                    3 => message = val,
+                                    _ => {}
+                                }
                             }
+                            let unread = pending_unread.remove(&uid).unwrap_or(true);
+                            let notif = PhoneNotification {
+                                uid,
+                                app_name: friendly_ios_app_name(&app_id),
+                                app_id,
+                                title,
+                                subtitle,
+                                message,
+                                timestamp: Local::now().format("%H:%M").to_string(),
+                                unread,
+                            };
+                            feed.retain(|n| n.uid != uid);
+                            feed.push_front(notif);
+                            while feed.len() > 30 {
+                                feed.pop_back();
+                            }
+                            on_update(AncsSnapshot {
+                                status: AncsStatus::Connected { device_name: dev.device_name.clone() },
+                                notifications: feed.iter().cloned().collect(),
+                            });
                         }
-                        let unread = pending_unread.remove(&uid).unwrap_or(true);
-                        let notif = PhoneNotification {
-                            uid,
-                            app_name: friendly_ios_app_name(&app_id),
-                            app_id,
-                            title,
-                            subtitle,
-                            message,
-                            timestamp: Local::now().format("%H:%M").to_string(),
-                            unread,
-                        };
-                        feed.retain(|n| n.uid != uid);
-                        feed.push_front(notif);
-                        while feed.len() > 30 {
-                            feed.pop_back();
-                        }
-                        on_update(AncsSnapshot {
-                            status: AncsStatus::Connected { device_name: dev.device_name.clone() },
-                            notifications: feed.iter().cloned().collect(),
-                        });
                     }
                 }
             }
@@ -428,9 +590,10 @@ async fn attach_and_listen(
                 });
             }
             _ = health_tick.tick() => {
-                // Verify characteristic still exists on BlueZ
-                if ns_proxy.get_property::<bool>("Notifying").await.is_err() {
-                    return true;
+                // Treat BOTH D-Bus error AND Notifying==false as disconnected!
+                match ns_proxy.get_property::<bool>("Notifying").await {
+                    Ok(true) => {}
+                    _ => return true,
                 }
             }
         }
@@ -460,7 +623,8 @@ async fn handle_command(
                     req.push(2u8); // CommandIDPerformNotificationAction
                     req.extend_from_slice(&uid.to_le_bytes());
                     req.push(1u8); // ActionIDNegative (Dismiss)
-                    let opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    opts.insert("type", Value::Str("request".into()));
                     let _: Result<(), _> = cp.call("WriteValue", &(req, opts)).await;
                 }
             }
@@ -508,5 +672,35 @@ mod tests {
         assert_eq!(friendly_ios_app_name("com.apple.MobileSMS"), "Messages");
         assert_eq!(friendly_ios_app_name("com.burbn.instagram"), "Instagram");
         assert_eq!(friendly_ios_app_name("com.example.CustomApp"), "CustomApp");
+    }
+
+    #[test]
+    fn test_ancs_reassembler_handles_20byte_mtu_fragmentation() {
+        let mut full = vec![0u8, 0x09, 0x08, 0x07, 0x06];
+        for (id, s) in [
+            (0u8, "net.whatsapp.WhatsApp"),
+            (1u8, "Aarav"),
+            (2u8, ""),
+            (3u8, "Hey! Are we hitting the gym at 7pm today? Don't forget water."),
+        ] {
+            full.push(id);
+            full.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            full.extend_from_slice(s.as_bytes());
+        }
+        let mut reasm = AncsReassembler::new();
+        let mut got = None;
+        for chunk in full.chunks(20) {
+            if let Some(res) = reasm.push_chunk(chunk) {
+                got = Some(res);
+            }
+        }
+        let (uid, attrs) = got.expect("reassembler should emit complete notification");
+        assert_eq!(uid, 0x06070809);
+        assert_eq!(attrs.len(), 4);
+        assert_eq!(attrs[0], (0, "net.whatsapp.WhatsApp".into()));
+        assert_eq!(
+            attrs[3].1,
+            "Hey! Are we hitting the gym at 7pm today? Don't forget water."
+        );
     }
 }

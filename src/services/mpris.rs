@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedValue, Value};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, ProxyBuilder};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaSnapshot {
@@ -92,7 +93,7 @@ pub async fn run_mpris_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     MediaCommand::OpenSpotify => {
-                        open_spotify();
+                        tokio::task::spawn_blocking(open_spotify);
                     }
                     MediaCommand::PlayPause | MediaCommand::Next | MediaCommand::Previous => {
                         if let Some(ref bus) = current.player_bus {
@@ -102,12 +103,17 @@ pub async fn run_mpris_loop(
                                 MediaCommand::Previous => "Previous",
                                 _ => unreachable!(),
                             };
-                            if let Ok(proxy) = Proxy::new(
-                                &conn,
-                                bus.as_str(),
-                                "/org/mpris/MediaPlayer2",
-                                "org.mpris.MediaPlayer2.Player",
-                            ).await {
+                            if let Ok(proxy) = ProxyBuilder::<zbus::Proxy<'_>>::new(&conn)
+                                .destination(bus.as_str())
+                                .unwrap()
+                                .path("/org/mpris/MediaPlayer2")
+                                .unwrap()
+                                .interface("org.mpris.MediaPlayer2.Player")
+                                .unwrap()
+                                .cache_properties(CacheProperties::No)
+                                .build()
+                                .await
+                            {
                                 let _: Result<(), _> = proxy.call(method, &()).await;
                             }
                             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -116,6 +122,9 @@ pub async fn run_mpris_loop(
                                     current = next.clone();
                                     on_update(next);
                                 }
+                            } else if current.player_bus.is_some() {
+                                current = MediaSnapshot::default();
+                                on_update(current.clone());
                             }
                         }
                     }
@@ -129,35 +138,38 @@ async fn poll_mpris(
     conn: &Connection,
     cached_art: &mut Option<(String, (u32, u32, Vec<u8>))>,
 ) -> Option<MediaSnapshot> {
-    let dbus = Proxy::new(
-        conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .await
-    .ok()?;
+    let dbus = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
+        .destination("org.freedesktop.DBus")
+        .ok()?
+        .path("/org/freedesktop/DBus")
+        .ok()?
+        .interface("org.freedesktop.DBus")
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
     let names: Vec<String> = dbus.call("ListNames", &()).await.ok()?;
     let bus = pick_preferred_player(&names)?;
 
-    let player_proxy = Proxy::new(
-        conn,
-        bus.as_str(),
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player",
-    )
-    .await
-    .ok()?;
-
-    let status: String = player_proxy
-        .get_property("PlaybackStatus")
+    let player_proxy = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
+        .destination(bus.as_str())
+        .ok()?
+        .path("/org/mpris/MediaPlayer2")
+        .ok()?
+        .interface("org.mpris.MediaPlayer2.Player")
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
         .await
-        .unwrap_or_else(|_| "Stopped".into());
+        .ok()?;
+
+    // If PlaybackStatus fails (player vanished between ListNames and query), return None immediately
+    let status: String = player_proxy.get_property("PlaybackStatus").await.ok()?;
     let playing = status == "Playing";
 
     let pos_us: i64 = player_proxy.get_property("Position").await.unwrap_or(0);
-    let meta: HashMap<String, OwnedValue> =
-        player_proxy.get_property("Metadata").await.unwrap_or_default();
+    let meta: HashMap<String, OwnedValue> = player_proxy.get_property("Metadata").await.ok()?;
 
     let title = extract_string(&meta, "xesam:title").unwrap_or_default();
     let album = extract_string(&meta, "xesam:album").unwrap_or_default();
@@ -165,16 +177,18 @@ async fn poll_mpris(
     let art_url = extract_string(&meta, "mpris:artUrl").unwrap_or_default();
     let dur_us = extract_u64(&meta, "mpris:length").unwrap_or(0);
 
-    let root_proxy = Proxy::new(
-        conn,
-        bus.as_str(),
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2",
-    )
-    .await
-    .ok();
-    let identity = if let Some(rp) = root_proxy {
-        rp.get_property::<String>("Identity").await.ok()
+    let root_proxy = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
+        .destination(bus.as_str())
+        .ok()
+        .and_then(|b| b.path("/org/mpris/MediaPlayer2").ok())
+        .and_then(|b| b.interface("org.mpris.MediaPlayer2").ok())
+        .map(|b| b.cache_properties(CacheProperties::No));
+    let identity = if let Some(b) = root_proxy {
+        if let Ok(rp) = b.build().await {
+            rp.get_property::<String>("Identity").await.ok()
+        } else {
+            None
+        }
     } else {
         None
     };

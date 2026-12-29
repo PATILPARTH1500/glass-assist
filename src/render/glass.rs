@@ -49,7 +49,38 @@ pub struct FontEngine {
     sans_reg: Font,
     sans_bold: Font,
     mono_bold: Font,
+    fallbacks: Mutex<Vec<Font>>,
+    tried_fallback_scripts: Mutex<Vec<u32>>,
     cache: Mutex<HashMap<GlyphKey, CachedGlyph>>,
+}
+
+fn find_fallback_ttf(charset_pat: &str) -> Option<String> {
+    let out = Command::new("fc-list")
+        .args([charset_pat, "file"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut first_ttf: Option<String> = None;
+    for line in text.lines() {
+        let path = line.trim().trim_end_matches(':').trim();
+        let lower = path.to_lowercase();
+        if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+            continue;
+        }
+        if !std::path::Path::new(path).is_file() {
+            continue;
+        }
+        if lower.contains("regular") || lower.contains("medium") {
+            return Some(path.to_string());
+        }
+        if first_ttf.is_none() {
+            first_ttf = Some(path.to_string());
+        }
+    }
+    first_ttf
 }
 
 fn find_font_file(pattern: &str) -> Option<String> {
@@ -134,6 +165,8 @@ impl FontEngine {
             sans_reg,
             sans_bold,
             mono_bold,
+            fallbacks: Mutex::new(Vec::new()),
+            tried_fallback_scripts: Mutex::new(Vec::new()),
             cache: Mutex::new(HashMap::with_capacity(256)),
         }
     }
@@ -148,6 +181,50 @@ impl FontEngine {
         }
     }
 
+    fn is_emoji_codepoint(ch: char) -> bool {
+        let cp = ch as u32;
+        (0x1F300..=0x1FAFF).contains(&cp) || (0x2600..=0x27BF).contains(&cp)
+    }
+
+    fn ensure_fallback_for(&self, ch: char) -> Option<usize> {
+        if ch.is_control() || ch.is_whitespace() || Self::is_emoji_codepoint(ch) {
+            return None;
+        }
+        {
+            let fbs = self.fallbacks.lock().unwrap();
+            for (idx, fb) in fbs.iter().enumerate() {
+                if fb.lookup_glyph_index(ch) != 0 {
+                    return Some(idx);
+                }
+            }
+        }
+        // Group script probe by 256-codepoint block so we call fc-match at most once per script
+        let block = (ch as u32) >> 8;
+        {
+            let mut tried = self.tried_fallback_scripts.lock().unwrap();
+            if tried.contains(&block) || tried.len() >= 4 {
+                return None;
+            }
+            tried.push(block);
+        }
+        let pat = format!(":charset={:04x}", ch as u32);
+        let path = find_fallback_ttf(&pat)?;
+        let bytes = std::fs::read(&path).ok()?;
+        let settings = FontSettings {
+            scale: 24.0,
+            load_substitutions: false,
+            ..FontSettings::default()
+        };
+        let font = Font::from_bytes(bytes, settings).ok()?;
+        if font.lookup_glyph_index(ch) == 0 {
+            return None;
+        }
+        let mut fbs = self.fallbacks.lock().unwrap();
+        let idx = fbs.len();
+        fbs.push(font);
+        Some(idx)
+    }
+
     fn safe_char(font: &Font, ch: char) -> Option<char> {
         if ch.is_control() {
             return None;
@@ -157,7 +234,6 @@ impl FontEngine {
         } else if ch.is_whitespace() {
             Some(' ')
         } else {
-            // Gracefully skip unsupported color emojis / missing glyphs instead of tofu boxes
             None
         }
     }
@@ -168,6 +244,9 @@ impl FontEngine {
         for ch in text.chars() {
             if let Some(c) = Self::safe_char(font, ch) {
                 width += font.metrics(c, size).advance_width;
+            } else if let Some(fb_idx) = self.ensure_fallback_for(ch) {
+                let fbs = self.fallbacks.lock().unwrap();
+                width += fbs[fb_idx].metrics(ch, size).advance_width;
             }
         }
         (width, size * 1.15)
@@ -184,13 +263,20 @@ impl FontEngine {
         let mut cur_w = 0.0;
         let (_, font) = self.font_for(bold, mono);
         for ch in text.chars() {
-            if let Some(c) = Self::safe_char(font, ch) {
-                let aw = font.metrics(c, size).advance_width;
-                if cur_w + aw + ell_w > max_w {
+            let aw = if let Some(c) = Self::safe_char(font, ch) {
+                Some((c, font.metrics(c, size).advance_width))
+            } else if let Some(fb_idx) = self.ensure_fallback_for(ch) {
+                let fbs = self.fallbacks.lock().unwrap();
+                Some((ch, fbs[fb_idx].metrics(ch, size).advance_width))
+            } else {
+                None
+            };
+            if let Some((c, w_ch)) = aw {
+                if cur_w + w_ch + ell_w > max_w {
                     break;
                 }
                 acc.push(c);
-                cur_w += aw;
+                cur_w += w_ch;
             }
         }
         acc.push_str(ell);
@@ -303,16 +389,25 @@ impl FontEngine {
         }
 
         for ch in text.chars() {
-            let Some(c) = Self::safe_char(font, ch) else {
+            let (use_idx, use_ch, fb_opt) = if let Some(c) = Self::safe_char(font, ch) {
+                (font_idx, c, None)
+            } else if let Some(fb_idx) = self.ensure_fallback_for(ch) {
+                (10 + fb_idx as u8, ch, Some(fb_idx))
+            } else {
                 continue;
             };
             let key = GlyphKey {
-                font_idx,
-                ch: c,
+                font_idx: use_idx,
+                ch: use_ch,
                 size_tenths,
             };
             let entry = cache.entry(key).or_insert_with(|| {
-                let (metrics, bitmap) = font.rasterize(c, size);
+                let (metrics, bitmap) = if let Some(fb_idx) = fb_opt {
+                    let fbs = self.fallbacks.lock().unwrap();
+                    fbs[fb_idx].rasterize(use_ch, size)
+                } else {
+                    font.rasterize(use_ch, size)
+                };
                 CachedGlyph { metrics, bitmap }
             });
             let m = entry.metrics;
@@ -713,5 +808,16 @@ mod tests {
             false,
             [255, 255, 255, 255],
         );
+    }
+
+    #[test]
+    fn test_font_engine_renders_devanagari_via_lazy_fallback() {
+        let fe = FontEngine::new();
+        let mut pm = Pixmap::new(200, 60).unwrap();
+        let (w, _) = fe.measure_text("नमस्ते", 16.0, false, false);
+        assert!(w > 10.0, "Devanagari should have non-zero width via fallback font, got {w}");
+        fe.draw_text(&mut pm, "नमस्ते", 8.0, 20.0, 16.0, false, false, [255, 255, 255, 255]);
+        let lit_pixels = pm.data().chunks_exact(4).filter(|p| p[3] > 20).count();
+        assert!(lit_pixels > 20, "expected rendered Devanagari pixels, got {lit_pixels}");
     }
 }

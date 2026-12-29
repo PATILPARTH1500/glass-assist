@@ -1,8 +1,10 @@
 use chrono::{Datelike, Local, NaiveDate};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,19 +74,92 @@ impl Default for PinMode {
     }
 }
 
+fn de_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(|x| x.min(u32::MAX as u64) as u32)
+            .or_else(|| n.as_f64().map(|f| f.max(0.0).round() as u32))
+            .unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_f32_lenient<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64().map(|f| f as f32).unwrap_or(0.0),
+        _ => 0.0,
+    })
+}
+
+fn de_bool_lenient<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Bool(b)) => b,
+        _ => false,
+    })
+}
+
+fn de_opt_i32_lenient<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .map(|x| x as i32)
+            .or_else(|| n.as_f64().map(|f| f.round() as i32)),
+        _ => None,
+    })
+}
+
+fn de_weeks_lenient<'de, D>(deserializer: D) -> Result<BTreeMap<String, u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let Some(map) = raw {
+        for (k, v) in map {
+            let val = match v {
+                serde_json::Value::Number(n) => n
+                    .as_u64()
+                    .map(|x| x as u32)
+                    .or_else(|| n.as_f64().map(|f| f.max(0.0).round() as u32))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            out.insert(k, val);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DayProgress {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     pub protein: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     pub steps: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f32_lenient")]
     pub study: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub gym: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub noporn: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub sleep: bool,
 }
 
@@ -127,13 +202,13 @@ pub struct WindowPos {
 pub struct AppState {
     #[serde(default)]
     pub days: BTreeMap<String, DayProgress>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_weeks_lenient")]
     pub weeks: BTreeMap<String, u32>,
     #[serde(default)]
     pub ball_pos: Option<WindowPos>,
     #[serde(default)]
     pub popout_positions: BTreeMap<String, WindowPos>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub locked: bool,
     #[serde(default)]
     pub pin_mode: PinMode,
@@ -156,17 +231,19 @@ impl Default for AppState {
 struct LegacyState {
     #[serde(default)]
     days: BTreeMap<String, DayProgress>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_weeks_lenient")]
     weeks: BTreeMap<String, u32>,
-    #[serde(rename = "orbX")]
+    #[serde(default, rename = "orbX", deserialize_with = "de_opt_i32_lenient")]
     orb_x: Option<i32>,
-    #[serde(rename = "orbY")]
+    #[serde(default, rename = "orbY", deserialize_with = "de_opt_i32_lenient")]
     orb_y: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     x: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     y: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     locked: bool,
-    #[serde(rename = "pinMode")]
+    #[serde(default, rename = "pinMode")]
     pin_mode: Option<String>,
 }
 
@@ -175,6 +252,7 @@ pub struct FocusTimerState {
     pub preset_mins: u32,
     pub remaining_secs: u32,
     pub running: bool,
+    end_instant: Option<Instant>,
 }
 
 impl Default for FocusTimerState {
@@ -183,6 +261,7 @@ impl Default for FocusTimerState {
             preset_mins: 25,
             remaining_secs: 25 * 60,
             running: false,
+            end_instant: None,
         }
     }
 }
@@ -192,21 +271,58 @@ impl FocusTimerState {
         self.preset_mins = mins.max(1);
         self.remaining_secs = self.preset_mins * 60;
         self.running = false;
+        self.end_instant = None;
     }
 
-    pub fn toggle_run(&mut self) {
+    pub fn start_at(&mut self, now: Instant) {
         if self.remaining_secs == 0 {
             self.remaining_secs = self.preset_mins * 60;
         }
-        self.running = !self.running;
+        self.running = true;
+        self.end_instant = Some(now + Duration::from_secs(self.remaining_secs as u64));
+    }
+
+    pub fn toggle_run(&mut self) {
+        if self.running {
+            let now = Instant::now();
+            let _ = self.sync_at(now);
+            self.running = false;
+            self.end_instant = None;
+        } else {
+            self.start_at(Instant::now());
+        }
     }
 
     pub fn reset(&mut self) {
         self.running = false;
+        self.end_instant = None;
         self.remaining_secs = self.preset_mins * 60;
     }
 
-    /// Advance timer by 1 second. Returns `Some(preset_mins)` when it hits 00:00.
+    /// Sync remaining seconds against monotonic wall clock (zero drift).
+    /// Returns `Some(preset_mins)` when countdown reaches 00:00.
+    pub fn sync_at(&mut self, now: Instant) -> Option<u32> {
+        if !self.running {
+            return None;
+        }
+        let end = self.end_instant.unwrap_or(now);
+        if now >= end {
+            self.remaining_secs = 0;
+            self.running = false;
+            self.end_instant = None;
+            Some(self.preset_mins)
+        } else {
+            let rem = end.saturating_duration_since(now);
+            // Round up fractional seconds slightly so 25:00 -> 24:59 happens cleanly at 1.0s
+            self.remaining_secs = rem.as_secs() as u32 + if rem.subsec_millis() > 500 { 1 } else { 0 };
+            if self.remaining_secs > self.preset_mins * 60 {
+                self.remaining_secs = self.preset_mins * 60;
+            }
+            None
+        }
+    }
+
+    /// Advance timer by 1 second (kept for deterministic unit tests).
     pub fn tick_one_sec(&mut self) -> Option<u32> {
         if !self.running {
             return None;
@@ -217,6 +333,7 @@ impl FocusTimerState {
         } else {
             self.remaining_secs = 0;
             self.running = false;
+            self.end_instant = None;
             Some(self.preset_mins)
         }
     }
@@ -253,38 +370,62 @@ pub fn current_week_key() -> String {
 impl AppState {
     pub fn load_or_migrate(config_path: &Path, legacy_path: &Path) -> Self {
         if config_path.exists() {
-            if let Ok(raw) = fs::read_to_string(config_path) {
-                if let Ok(st) = serde_json::from_str::<AppState>(&raw) {
-                    return st;
+            match fs::read_to_string(config_path) {
+                Ok(raw) => match serde_json::from_str::<AppState>(&raw) {
+                    Ok(st) => return st,
+                    Err(e) => {
+                        eprintln!(
+                            "[glass-assist] Corrupt state file {:?}: {e}; preserving backup.",
+                            config_path
+                        );
+                        let backup = config_path.with_extension("json.corrupt");
+                        if !backup.exists() {
+                            let _ = fs::rename(config_path, &backup);
+                        }
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[glass-assist] Failed to read {:?}: {e}", config_path);
                 }
             }
             return AppState::default();
         }
 
         if legacy_path.exists() {
-            if let Ok(raw) = fs::read_to_string(legacy_path) {
-                if let Ok(leg) = serde_json::from_str::<LegacyState>(&raw) {
-                    let ball_pos = match (leg.orb_x, leg.orb_y) {
-                        (Some(x), Some(y)) => Some(WindowPos { x, y }),
-                        _ => match (leg.x, leg.y) {
+            match fs::read_to_string(legacy_path) {
+                Ok(raw) => match serde_json::from_str::<LegacyState>(&raw) {
+                    Ok(leg) => {
+                        let ball_pos = match (leg.orb_x, leg.orb_y) {
                             (Some(x), Some(y)) => Some(WindowPos { x, y }),
-                            _ => None,
-                        },
-                    };
-                    let pin_mode = match leg.pin_mode.as_deref() {
-                        Some("desktop") => PinMode::Desktop,
-                        _ => PinMode::Top,
-                    };
-                    let migrated = AppState {
-                        days: leg.days,
-                        weeks: leg.weeks,
-                        ball_pos,
-                        popout_positions: BTreeMap::new(),
-                        locked: leg.locked,
-                        pin_mode,
-                    };
-                    let _ = migrated.save_atomic(config_path);
-                    return migrated;
+                            _ => match (leg.x, leg.y) {
+                                (Some(x), Some(y)) => Some(WindowPos { x, y }),
+                                _ => None,
+                            },
+                        };
+                        let pin_mode = match leg.pin_mode.as_deref() {
+                            Some("desktop") => PinMode::Desktop,
+                            _ => PinMode::Top,
+                        };
+                        let migrated = AppState {
+                            days: leg.days,
+                            weeks: leg.weeks,
+                            ball_pos,
+                            popout_positions: BTreeMap::new(),
+                            locked: leg.locked,
+                            pin_mode,
+                        };
+                        let _ = migrated.save_atomic(config_path);
+                        return migrated;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[glass-assist] Failed to migrate legacy state {:?}: {e}",
+                            legacy_path
+                        );
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[glass-assist] Failed to read legacy state {:?}: {e}", legacy_path);
                 }
             }
         }
@@ -298,7 +439,11 @@ impl AppState {
         }
         let tmp = path.with_extension("tmp");
         let data = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into());
-        fs::write(&tmp, data)?;
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()?;
+        }
         fs::rename(tmp, path)?;
         Ok(())
     }
@@ -475,6 +620,47 @@ mod tests {
     }
 
     #[test]
+    fn test_corrupt_state_preserves_backup_file() {
+        let dir = tmp_dir("corrupt_backup");
+        let current = dir.join("state.json");
+        let legacy = dir.join("none.json");
+        fs::write(&current, "{broken json!!!").unwrap();
+
+        let _st = AppState::load_or_migrate(&current, &legacy);
+        let backup = dir.join("state.json.corrupt");
+        assert!(backup.exists(), "expected corrupt backup at {:?}", backup);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{broken json!!!");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_migration_accepts_float_ints_and_nulls() {
+        let dir = tmp_dir("legacy_floats");
+        let legacy = dir.join("legacy.json");
+        let current = dir.join("state.json");
+        fs::write(
+            &legacy,
+            r#"{
+              "days": {
+                "2026-12-30": {"protein": 75.0, "steps": 10.0, "study": 3.5, "gym": null, "noporn": true}
+              },
+              "weeks": {"2026-W53": 6.0},
+              "orbX": 3716.0,
+              "orbY": null
+            }"#,
+        )
+        .unwrap();
+
+        let st = AppState::load_or_migrate(&current, &legacy);
+        assert_eq!(st.days["2026-12-30"].protein, 75);
+        assert_eq!(st.days["2026-12-30"].steps, 10);
+        assert!(!st.days["2026-12-30"].gym);
+        assert!(st.days["2026-12-30"].noporn);
+        assert_eq!(st.weeks["2026-W53"], 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_daily_tasks_steppers_toggle_and_streak() {
         let mut st = AppState::default();
         st.step_task("protein", 25);
@@ -524,6 +710,19 @@ mod tests {
         st.credit_study_minutes(60 * 10);
         assert!((st.today().study - 6.0).abs() < 0.01);
         assert_eq!(st.today().completed_count(), 1);
+    }
+
+    #[test]
+    fn test_focus_timer_sync_from_instant_has_zero_drift() {
+        let mut timer = FocusTimerState::default();
+        timer.set_preset(25);
+        let t0 = Instant::now();
+        timer.start_at(t0);
+        assert_eq!(timer.sync_at(t0 + Duration::from_millis(1250)), None);
+        assert_eq!(timer.remaining_secs, 25 * 60 - 1);
+        assert_eq!(timer.sync_at(t0 + Duration::from_secs(25 * 60)), Some(25));
+        assert_eq!(timer.remaining_secs, 0);
+        assert!(!timer.running);
     }
 
     #[test]
