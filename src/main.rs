@@ -1,3 +1,6 @@
+use glass_assist::render::anim::{
+    gnome_animations_enabled, AnimRect, TransitionAnim, TransitionKind,
+};
 use glass_assist::render::ball::{render_ball, BallRenderInput};
 use glass_assist::render::glass::{FontEngine, Hitbox};
 use glass_assist::render::menu::{render_menu, MenuRenderInput, MENU_WIN_H, MENU_WIN_W};
@@ -30,6 +33,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
 use tokio::sync::mpsc as tokio_mpsc;
 use x11rb::protocol::xproto::Window;
 
@@ -155,6 +159,14 @@ fn hub_dims(mode: HubMode) -> (i32, i32, i32) {
     }
 }
 
+fn hub_radius(mode: HubMode) -> f32 {
+    match mode {
+        HubMode::Ball => 32.0,
+        HubMode::Menu => 28.0,
+        HubMode::Widget(_) => 26.0,
+    }
+}
+
 fn toggle_autostart_file() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let path = PathBuf::from(&home).join(".config/autostart/glass-assist.desktop");
@@ -165,7 +177,7 @@ fn toggle_autostart_file() {
             let _ = std::fs::create_dir_all(p);
         }
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Glass Assist\nComment=Liquid Glass Assistive Ball\nExec={home}/.local/bin/glass-assist\nIcon={home}/.local/share/daily-glass-widget/icon.svg\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n"
+            "[Desktop Entry]\nType=Application\nName=Glass Assist\nComment=Frosted White Assistive Ball\nExec={home}/.local/bin/glass-assist\nIcon={home}/.local/share/daily-glass-widget/icon.svg\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n"
         );
         let _ = std::fs::write(&path, content);
     }
@@ -183,6 +195,7 @@ fn main() {
     let config_path = default_config_path();
     let legacy_path = default_legacy_path();
     let mut state = AppState::load_or_migrate(&config_path, &legacy_path);
+    let animations_enabled = gnome_animations_enabled();
 
     let mut x11 = match X11Manager::connect() {
         Ok(m) => m,
@@ -198,7 +211,6 @@ fn main() {
         x11.primary_monitor.h as u32,
     );
 
-    // Start cleanly as the single Assistive Ball
     let mut hub_mode = HubMode::Ball;
     let init_pos = state.ball_pos.unwrap_or_else(|| {
         let pm = x11.primary_monitor;
@@ -275,7 +287,6 @@ fn main() {
                 }
             });
 
-            // Initial non-blocking volume query
             let ev_v0 = bg_ev_tx.clone();
             let w_v0 = Arc::clone(&wake_bg);
             tokio::spawn(async move {
@@ -331,12 +342,14 @@ fn main() {
     ui_states.insert(hub_win, WindowUiState::new());
     let mut popouts: HashMap<Window, WidgetKind> = HashMap::new();
 
-    // Preserved ball anchor so edge-clamped expansions ALWAYS return to exact ball coordinates
     let mut ball_anchor_pos: Option<WindowPos> = Some(WindowPos { x: ix, y: iy });
     let mut expanded_dragged = false;
-
     let mut ball_press_root: Option<(i32, i32)> = None;
     let mut ball_drag_started = false;
+
+    let mut last_hub_pm: Option<Pixmap> = None;
+    let mut active_anim: Option<TransitionAnim> = None;
+    let mut pending_anim_hits: Option<Vec<Hitbox>> = None;
 
     let mut reset_confirm_until: Option<Instant> = None;
     let mut pending_move_assert: Option<(Instant, Window, i32, i32)> = None;
@@ -346,34 +359,56 @@ fn main() {
     let mut dirty_windows: Vec<Window> = vec![hub_win];
     let mut should_quit = false;
 
-    let mut transition_hub = |x11: &mut X11Manager,
-                              state: &mut AppState,
-                              ui_states: &mut HashMap<Window, WindowUiState>,
-                              hub_mode: &mut HubMode,
-                              next_mode: HubMode,
-                              ball_anchor_pos: &mut Option<WindowPos>,
-                              expanded_dragged: &mut bool,
-                              pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
-                              dirty: &mut Vec<Window>| {
+    let mut start_transition = |next_mode: HubMode,
+                                x11: &mut X11Manager,
+                                state: &mut AppState,
+                                ui_states: &mut HashMap<Window, WindowUiState>,
+                                hub_mode: &mut HubMode,
+                                ball_anchor_pos: &mut Option<WindowPos>,
+                                expanded_dragged: &mut bool,
+                                last_hub_pm: &mut Option<Pixmap>,
+                                active_anim: &mut Option<TransitionAnim>,
+                                pending_anim_hits: &mut Option<Vec<Hitbox>>,
+                                pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
+                                dirty: &mut Vec<Window>,
+                                media: &MediaSnapshot,
+                                ancs: &AncsSnapshot,
+                                sys_snap: &SystemSnapshot,
+                                focus_timer: &FocusTimerState,
+                                reset_confirming: bool,
+                                wp: &WallpaperCache| {
         if *hub_mode == next_mode {
             return;
         }
-        let (cur_w, _cur_h, cur_gutter) = hub_dims(*hub_mode);
+        let prev_mode = *hub_mode;
+        let (cur_w, cur_h, cur_gutter) = hub_dims(prev_mode);
         let (next_w, next_h, next_gutter) = hub_dims(next_mode);
-        let (cur_x, cur_y) = x11.query_window_pos(hub_win).unwrap_or_else(|| {
-            let p = state.ball_pos.unwrap_or(WindowPos { x: 100, y: 100 });
-            (p.x, p.y)
-        });
 
-        // Save exact ball anchor when expanding from Ball
-        if *hub_mode == HubMode::Ball {
+        // If interrupting a running animation, start from its current visual position
+        let (cur_x, cur_y, prev_pm_opt) = if let Some(prev_anim) = active_anim.take() {
+            let mon_s = x11.monitor_for_point(prev_anim.stage_win_x, prev_anim.stage_win_y);
+            let (snap, _) = prev_anim.render_frame(
+                Instant::now(),
+                wp,
+                (prev_anim.stage_win_x - mon_s.x) as f32,
+                (prev_anim.stage_win_y - mon_s.y) as f32,
+            );
+            (prev_anim.target_win_x, prev_anim.target_win_y, Some(snap))
+        } else {
+            let (qx, qy) = x11.query_window_pos(hub_win).unwrap_or_else(|| {
+                let p = state.ball_pos.unwrap_or(WindowPos { x: 100, y: 100 });
+                (p.x, p.y)
+            });
+            (qx, qy, last_hub_pm.clone())
+        };
+
+        if prev_mode == HubMode::Ball {
             *ball_anchor_pos = Some(WindowPos { x: cur_x, y: cur_y });
             *expanded_dragged = false;
         }
 
         let mon = x11.monitor_for_point(cur_x + cur_w / 2, cur_y + 40);
         let (nx, ny) = if next_mode == HubMode::Ball && !*expanded_dragged {
-            // Exact zero-drift restore to saved ball anchor even after edge-clamped expansion!
             if let Some(anchor) = *ball_anchor_pos {
                 let amon = x11.monitor_for_point(anchor.x + BALL_WIN_W / 2, anchor.y + BALL_WIN_H / 2);
                 clamp_to_workarea(anchor.x, anchor.y, BALL_WIN_W, BALL_WIN_H, amon)
@@ -384,7 +419,6 @@ fn main() {
             compute_transition_pos(cur_x, cur_y, cur_w, cur_gutter, next_w, next_h, next_gutter, mon)
         };
 
-        let shrink_first = next_w < cur_w;
         *hub_mode = next_mode;
         if next_mode == HubMode::Ball {
             *ball_anchor_pos = Some(WindowPos { x: nx, y: ny });
@@ -392,21 +426,172 @@ fn main() {
             state.ball_pos = Some(WindowPos { x: nx, y: ny });
             let _ = state.save_atomic(&config_path);
         }
+
         if let Some(u) = ui_states.get_mut(&hub_win) {
             u.hover_id = None;
             u.pressed_id = None;
             u.pointer = None;
             u.scroll_idx = 0;
         }
+
+        // Pre-render the destination snapshot once for 60fps zero-reflow morphing
+        let target_mon = x11.monitor_for_point(nx + next_w / 2, ny + next_h / 2);
+        let (to_pm, to_hits) = render_hub_mode(
+            next_mode,
+            &fonts,
+            wp,
+            state,
+            media,
+            ancs,
+            sys_snap,
+            focus_timer,
+            reset_confirming,
+            0,
+            None,
+            None,
+            None,
+            false,
+            (nx - target_mon.x) as f32,
+            (ny - target_mon.y) as f32,
+        );
+
+        let kind = match (prev_mode, next_mode) {
+            (HubMode::Ball, _) => TransitionKind::ExpandFromBall,
+            (_, HubMode::Ball) => TransitionKind::CollapseToBall,
+            (HubMode::Menu, HubMode::Widget(_)) => TransitionKind::SlideForward,
+            _ => TransitionKind::SlideBack,
+        };
+
+        if animations_enabled {
+            if let Some(from_pm) = prev_pm_opt {
+                let stage_x = cur_x.min(nx);
+                let stage_y = cur_y.min(ny);
+                let stage_r = (cur_x + cur_w).max(nx + next_w);
+                let stage_b = (cur_y + cur_h).max(ny + next_h);
+                let stage_w = (stage_r - stage_x).max(1);
+                let stage_h = (stage_b - stage_y).max(1);
+
+                let from_off = ((cur_x - stage_x) as f32, (cur_y - stage_y) as f32);
+                let to_off = ((nx - stage_x) as f32, (ny - stage_y) as f32);
+
+                let from_rect = AnimRect {
+                    x: from_off.0 + cur_gutter as f32,
+                    y: from_off.1 + cur_gutter as f32,
+                    w: (cur_w - cur_gutter * 2) as f32,
+                    h: (cur_h - cur_gutter * 2) as f32,
+                    r: hub_radius(prev_mode),
+                };
+                let to_rect = AnimRect {
+                    x: to_off.0 + next_gutter as f32,
+                    y: to_off.1 + next_gutter as f32,
+                    w: (next_w - next_gutter * 2) as f32,
+                    h: (next_h - next_gutter * 2) as f32,
+                    r: hub_radius(next_mode),
+                };
+
+                // Size the transparent stage ONCE so Mutter never jitters mid-animation!
+                x11.move_resize(
+                    hub_win,
+                    stage_x,
+                    stage_y,
+                    stage_w as u16,
+                    stage_h as u16,
+                    false,
+                );
+
+                let duration_ms = match kind {
+                    TransitionKind::ExpandFromBall => 235,
+                    TransitionKind::CollapseToBall => 205,
+                    TransitionKind::SlideForward | TransitionKind::SlideBack => 210,
+                };
+
+                *pending_anim_hits = Some(to_hits);
+                *active_anim = Some(TransitionAnim {
+                    kind,
+                    from_pm,
+                    to_pm,
+                    from_rect,
+                    to_rect,
+                    from_pm_offset: from_off,
+                    to_pm_offset: to_off,
+                    stage_w: stage_w as u32,
+                    stage_h: stage_h as u32,
+                    stage_win_x: stage_x,
+                    stage_win_y: stage_y,
+                    target_win_x: nx,
+                    target_win_y: ny,
+                    target_win_w: next_w as u16,
+                    target_win_h: next_h as u16,
+                    started_at: Instant::now(),
+                    duration: Duration::from_millis(duration_ms),
+                });
+                *pending_move_assert = None;
+                return;
+            }
+        }
+
+        // Reduced-motion / instant path
+        let shrink_first = next_w < cur_w;
         x11.move_resize(hub_win, nx, ny, next_w as u16, next_h as u16, shrink_first);
         *pending_move_assert = Some((Instant::now() + Duration::from_millis(45), hub_win, nx, ny));
-        if !dirty.contains(&hub_win) {
-            dirty.push(hub_win);
+        if let Some(u) = ui_states.get_mut(&hub_win) {
+            u.hitboxes = to_hits;
         }
+        *last_hub_pm = Some(to_pm);
+        mark_dirty(dirty, hub_win);
     };
 
     while !should_quit {
-        // 1. Render all dirty windows
+        // 1. Advance active 60fps morph transition OR render dirty static windows
+        if let Some(anim) = active_anim.take() {
+            let now = Instant::now();
+            let smon = x11.monitor_for_point(
+                anim.stage_win_x + anim.stage_w as i32 / 2,
+                anim.stage_win_y + anim.stage_h as i32 / 2,
+            );
+            let (frame_pm, finished) = anim.render_frame(
+                now,
+                &wp,
+                (anim.stage_win_x - smon.x) as f32,
+                (anim.stage_win_y - smon.y) as f32,
+            );
+            if finished {
+                // Shrink stage down to exact target window size ONCE (if stage was larger)
+                let needs_resize = anim.stage_w != anim.target_win_w as u32
+                    || anim.stage_h != anim.target_win_h as u32
+                    || anim.stage_win_x != anim.target_win_x
+                    || anim.stage_win_y != anim.target_win_y;
+                if needs_resize {
+                    x11.move_resize(
+                        hub_win,
+                        anim.target_win_x,
+                        anim.target_win_y,
+                        anim.target_win_w,
+                        anim.target_win_h,
+                        true,
+                    );
+                    pending_move_assert = Some((
+                        Instant::now() + Duration::from_millis(40),
+                        hub_win,
+                        anim.target_win_x,
+                        anim.target_win_y,
+                    ));
+                }
+                if let Some(hits) = pending_anim_hits.take() {
+                    if let Some(u) = ui_states.get_mut(&hub_win) {
+                        u.hitboxes = hits;
+                    }
+                }
+                x11.blit_pixmap(hub_win, &frame_pm);
+                last_hub_pm = Some(frame_pm);
+            } else {
+                x11.blit_pixmap(hub_win, &frame_pm);
+                active_anim = Some(anim);
+            }
+            // Clear hub from static dirty queue while animation owns hub drawing
+            dirty_windows.retain(|&w| w != hub_win);
+        }
+
         for win in dirty_windows.drain(..) {
             let Some(mw) = x11.windows.get(&win) else {
                 continue;
@@ -417,57 +602,46 @@ fn main() {
             let u = ui_states.entry(win).or_insert_with(WindowUiState::new);
             let hover_ref = u.hover_id.as_deref();
             let press_ref = u.pressed_id.as_deref();
-            let unread_iphone = ancs.notifications.iter().filter(|n| n.unread).count();
 
             let (pm, hits) = if win == hub_win {
-                match hub_mode {
-                    HubMode::Ball => render_ball(
-                        &wp,
-                        &BallRenderInput {
-                            daily_done: state.daily_completed_count(),
-                            daily_total: 6,
-                            unread_iphone,
-                            media_playing: media.playing,
-                            focus_running: focus_timer.running,
-                            hover: hover_ref == Some("orb_main"),
-                            pressed: press_ref == Some("orb_main") && !ball_drag_started,
-                            win_rel_x,
-                            win_rel_y,
-                        },
-                    ),
-                    HubMode::Menu => render_menu(
-                        &fonts,
-                        &wp,
-                        &MenuRenderInput {
-                            daily_done: state.daily_completed_count(),
-                            daily_total: 6,
-                            unread_iphone,
-                            iphone_connected: matches!(
-                                ancs.status,
-                                glass_assist::services::ancs::AncsStatus::Connected { .. }
-                            ),
-                            media_playing: media.playing,
-                            focus_running: focus_timer.running,
-                            locked: state.locked,
-                            pin_mode: state.pin_mode,
-                            hover_id: hover_ref,
-                            pressed_id: press_ref,
-                            pointer: u.pointer,
-                            win_rel_x,
-                            win_rel_y,
-                        },
-                    ),
-                    HubMode::Widget(kind) => render_widget_kind(
-                        kind, false, &fonts, &wp, &state, &media, &ancs, &sys_snap, &focus_timer,
-                        reset_confirm_until.is_some(), u.scroll_idx, hover_ref, press_ref,
-                        u.pointer, win_rel_x, win_rel_y,
-                    ),
-                }
+                let res = render_hub_mode(
+                    hub_mode,
+                    &fonts,
+                    &wp,
+                    &state,
+                    &media,
+                    &ancs,
+                    &sys_snap,
+                    &focus_timer,
+                    reset_confirm_until.is_some(),
+                    u.scroll_idx,
+                    hover_ref,
+                    press_ref,
+                    u.pointer,
+                    ball_drag_started,
+                    win_rel_x,
+                    win_rel_y,
+                );
+                last_hub_pm = Some(res.0.clone());
+                res
             } else if let Some(&kind) = popouts.get(&win) {
                 render_widget_kind(
-                    kind, true, &fonts, &wp, &state, &media, &ancs, &sys_snap, &focus_timer,
-                    reset_confirm_until.is_some(), u.scroll_idx, hover_ref, press_ref,
-                    u.pointer, win_rel_x, win_rel_y,
+                    kind,
+                    true,
+                    &fonts,
+                    &wp,
+                    &state,
+                    &media,
+                    &ancs,
+                    &sys_snap,
+                    &focus_timer,
+                    reset_confirm_until.is_some(),
+                    u.scroll_idx,
+                    hover_ref,
+                    press_ref,
+                    u.pointer,
+                    win_rel_x,
+                    win_rel_y,
                 )
             } else {
                 continue;
@@ -477,14 +651,16 @@ fn main() {
             x11.blit_pixmap(win, &pm);
         }
 
-        // 2. Compute optimal poll timeout (0.0% idle CPU)
+        // 2. Adaptive poll timeout (16ms = 60fps ONLY during active transition; 30s = 0.0% idle CPU!)
         let sys_visible = hub_mode == HubMode::Widget(WidgetKind::System)
             || popouts.values().any(|k| *k == WidgetKind::System);
 
-        let timeout_ms: i32 = if let Some((when, _, _, _)) = pending_move_assert {
+        let timeout_ms: i32 = if active_anim.is_some() {
+            16
+        } else if let Some((when, _, _, _)) = pending_move_assert {
             when.saturating_duration_since(Instant::now())
                 .as_millis()
-                .clamp(5, 50) as i32
+                .clamp(5, 45) as i32
         } else if focus_timer.running || reset_confirm_until.is_some() {
             250
         } else if sys_visible {
@@ -587,10 +763,12 @@ fn main() {
                     } else {
                         HubMode::Ball
                     };
-                    transition_hub(
-                        &mut x11, &mut state, &mut ui_states, &mut hub_mode, next,
-                        &mut ball_anchor_pos, &mut expanded_dragged,
-                        &mut pending_move_assert, &mut dirty_windows,
+                    start_transition(
+                        next, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
+                        &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
+                        &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
+                        &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
+                        reset_confirm_until.is_some(), &wp,
                     );
                 }
                 BgEvent::Tray(TrayEvent::TogglePin) => {
@@ -637,7 +815,7 @@ fn main() {
             match ev {
                 UiEvent::Expose { win } => mark_dirty(&mut dirty_windows, win),
                 UiEvent::Configure { win, x, y, .. } => {
-                    if pending_move_assert.is_none() {
+                    if pending_move_assert.is_none() && active_anim.is_none() {
                         if win == hub_win && hub_mode == HubMode::Ball {
                             if state.ball_pos != Some(WindowPos { x, y }) {
                                 ball_anchor_pos = Some(WindowPos { x, y });
@@ -654,7 +832,9 @@ fn main() {
                             }
                         }
                     }
-                    mark_dirty(&mut dirty_windows, win);
+                    if active_anim.is_none() || win != hub_win {
+                        mark_dirty(&mut dirty_windows, win);
+                    }
                 }
                 UiEvent::Motion {
                     win,
@@ -665,6 +845,7 @@ fn main() {
                 } => {
                     if win == hub_win
                         && hub_mode == HubMode::Ball
+                        && active_anim.is_none()
                         && !ball_drag_started
                         && !state.locked
                     {
@@ -686,26 +867,29 @@ fn main() {
                         let changed = new_hover != u.hover_id;
                         u.hover_id = new_hover;
                         u.pointer = Some((x, y));
-                        if changed || win != hub_win || hub_mode != HubMode::Ball {
+                        // Only redraw on hover target change (massive CPU reduction!)
+                        if changed {
                             mark_dirty(&mut dirty_windows, win);
                         }
                     }
                 }
                 UiEvent::Leave { win } => {
-                    // Only clear hover/pointer on genuine pointer leave; never wipe an active press
-                    // so ButtonRelease still fires reliably on XWayland/Mutter!
                     if let Some(u) = ui_states.get_mut(&win) {
-                        u.hover_id = None;
-                        u.pointer = None;
-                        mark_dirty(&mut dirty_windows, win);
+                        if u.hover_id.is_some() {
+                            u.hover_id = None;
+                            u.pointer = None;
+                            mark_dirty(&mut dirty_windows, win);
+                        }
                     }
                 }
                 UiEvent::KeyEscape { win } => {
                     if win == hub_win && hub_mode != HubMode::Ball {
-                        transition_hub(
-                            &mut x11, &mut state, &mut ui_states, &mut hub_mode, HubMode::Ball,
-                            &mut ball_anchor_pos, &mut expanded_dragged,
-                            &mut pending_move_assert, &mut dirty_windows,
+                        start_transition(
+                            HubMode::Ball, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
+                            &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
+                            &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
+                            &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
+                            reset_confirm_until.is_some(), &wp,
                         );
                     } else if popouts.remove(&win).is_some() {
                         ui_states.remove(&win);
@@ -783,10 +967,12 @@ fn main() {
                             u.pressed_id = None;
                         }
                         if was_pressed && !was_drag {
-                            transition_hub(
-                                &mut x11, &mut state, &mut ui_states, &mut hub_mode, HubMode::Menu,
-                                &mut ball_anchor_pos, &mut expanded_dragged,
-                                &mut pending_move_assert, &mut dirty_windows,
+                            start_transition(
+                                HubMode::Menu, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
+                                &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
+                                &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
+                                &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
+                                reset_confirm_until.is_some(), &wp,
                             );
                         } else {
                             mark_dirty(&mut dirty_windows, win);
@@ -817,16 +1003,86 @@ fn main() {
                             &mut sys_snap,
                             &mut reset_confirm_until,
                             &bg_cmd_tx,
-                            &mut transition_hub,
+                            &mut start_transition,
                             &mut ball_anchor_pos,
                             &mut expanded_dragged,
+                            &mut last_hub_pm,
+                            &mut active_anim,
+                            &mut pending_anim_hits,
                             &mut pending_move_assert,
                             &mut dirty_windows,
+                            &media,
+                            &ancs,
+                            &wp,
                         );
                     }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hub_mode(
+    mode: HubMode,
+    fonts: &FontEngine,
+    wp: &WallpaperCache,
+    state: &AppState,
+    media: &MediaSnapshot,
+    ancs: &AncsSnapshot,
+    sys_snap: &SystemSnapshot,
+    focus_timer: &FocusTimerState,
+    reset_confirming: bool,
+    scroll_idx: usize,
+    hover_id: Option<&str>,
+    pressed_id: Option<&str>,
+    pointer: Option<(f32, f32)>,
+    ball_drag_started: bool,
+    win_rel_x: f32,
+    win_rel_y: f32,
+) -> (Pixmap, Vec<Hitbox>) {
+    let unread_iphone = ancs.notifications.iter().filter(|n| n.unread).count();
+    match mode {
+        HubMode::Ball => render_ball(
+            wp,
+            &BallRenderInput {
+                daily_done: state.daily_completed_count(),
+                daily_total: 6,
+                unread_iphone,
+                media_playing: media.playing,
+                focus_running: focus_timer.running,
+                hover: hover_id == Some("orb_main"),
+                pressed: pressed_id == Some("orb_main") && !ball_drag_started,
+                win_rel_x,
+                win_rel_y,
+            },
+        ),
+        HubMode::Menu => render_menu(
+            fonts,
+            wp,
+            &MenuRenderInput {
+                daily_done: state.daily_completed_count(),
+                daily_total: 6,
+                unread_iphone,
+                iphone_connected: matches!(
+                    ancs.status,
+                    glass_assist::services::ancs::AncsStatus::Connected { .. }
+                ),
+                media_playing: media.playing,
+                focus_running: focus_timer.running,
+                locked: state.locked,
+                pin_mode: state.pin_mode,
+                hover_id,
+                pressed_id,
+                pointer,
+                win_rel_x,
+                win_rel_y,
+            },
+        ),
+        HubMode::Widget(kind) => render_widget_kind(
+            kind, false, fonts, wp, state, media, ancs, sys_snap, focus_timer,
+            reset_confirming, scroll_idx, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
+        ),
     }
 }
 
@@ -848,7 +1104,7 @@ fn render_widget_kind(
     pointer: Option<(f32, f32)>,
     win_rel_x: f32,
     win_rel_y: f32,
-) -> (tiny_skia::Pixmap, Vec<Hitbox>) {
+) -> (Pixmap, Vec<Hitbox>) {
     match kind {
         WidgetKind::Checklist => render_checklist(
             fonts, wp, state, reset_confirming, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
@@ -887,35 +1143,54 @@ fn handle_action<F>(
     sys_snap: &mut SystemSnapshot,
     reset_confirm_until: &mut Option<Instant>,
     bg_cmd_tx: &tokio_mpsc::UnboundedSender<BgCommand>,
-    transition_hub: &mut F,
+    start_transition: &mut F,
     ball_anchor_pos: &mut Option<WindowPos>,
     expanded_dragged: &mut bool,
+    last_hub_pm: &mut Option<Pixmap>,
+    active_anim: &mut Option<TransitionAnim>,
+    pending_anim_hits: &mut Option<Vec<Hitbox>>,
     pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
     dirty: &mut Vec<Window>,
+    media: &MediaSnapshot,
+    ancs: &AncsSnapshot,
+    wp: &WallpaperCache,
 ) where
     F: FnMut(
+        HubMode,
         &mut X11Manager,
         &mut AppState,
         &mut HashMap<Window, WindowUiState>,
         &mut HubMode,
-        HubMode,
         &mut Option<WindowPos>,
         &mut bool,
+        &mut Option<Pixmap>,
+        &mut Option<TransitionAnim>,
+        &mut Option<Vec<Hitbox>>,
         &mut Option<(Instant, Window, i32, i32)>,
         &mut Vec<Window>,
+        &MediaSnapshot,
+        &AncsSnapshot,
+        &SystemSnapshot,
+        &FocusTimerState,
+        bool,
+        &WallpaperCache,
     ),
 {
     match action {
         "collapse_btn" | "collapse_home" if win == hub_win => {
-            transition_hub(
-                x11, state, ui_states, hub_mode, HubMode::Ball,
-                ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+            start_transition(
+                HubMode::Ball, x11, state, ui_states, hub_mode, ball_anchor_pos,
+                expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
+                pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                reset_confirm_until.is_some(), wp,
             );
         }
         "back_menu" if win == hub_win => {
-            transition_hub(
-                x11, state, ui_states, hub_mode, HubMode::Menu,
-                ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+            start_transition(
+                HubMode::Menu, x11, state, ui_states, hub_mode, ball_anchor_pos,
+                expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
+                pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                reset_confirm_until.is_some(), wp,
             );
         }
         "close_popout" if win != hub_win => {
@@ -956,9 +1231,11 @@ fn handle_action<F>(
                         mark_dirty(dirty, pwin);
                     }
                 }
-                transition_hub(
-                    x11, state, ui_states, hub_mode, HubMode::Ball,
-                    ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+                start_transition(
+                    HubMode::Ball, x11, state, ui_states, hub_mode, ball_anchor_pos,
+                    expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
+                    pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                    reset_confirm_until.is_some(), wp,
                 );
             }
         }
@@ -1055,9 +1332,11 @@ fn handle_action<F>(
                     if kind == WidgetKind::Iphone {
                         let _ = bg_cmd_tx.send(BgCommand::Ancs(AncsCommand::MarkAllRead));
                     }
-                    transition_hub(
-                        x11, state, ui_states, hub_mode, HubMode::Widget(kind),
-                        ball_anchor_pos, expanded_dragged, pending_move_assert, dirty,
+                    start_transition(
+                        HubMode::Widget(kind), x11, state, ui_states, hub_mode, ball_anchor_pos,
+                        expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
+                        pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                        reset_confirm_until.is_some(), wp,
                     );
                 }
             } else if let Some(tid) = other.strip_prefix("task_row:") {
