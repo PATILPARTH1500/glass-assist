@@ -1,0 +1,548 @@
+use chrono::{Datelike, Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetKind {
+    Checklist,
+    Spotify,
+    Iphone,
+    Focus,
+    Controls,
+    System,
+}
+
+impl WidgetKind {
+    pub const ALL: [WidgetKind; 6] = [
+        WidgetKind::Checklist,
+        WidgetKind::Spotify,
+        WidgetKind::Iphone,
+        WidgetKind::Focus,
+        WidgetKind::Controls,
+        WidgetKind::System,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WidgetKind::Checklist => "checklist",
+            WidgetKind::Spotify => "spotify",
+            WidgetKind::Iphone => "iphone",
+            WidgetKind::Focus => "focus",
+            WidgetKind::Controls => "controls",
+            WidgetKind::System => "system",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            WidgetKind::Checklist => "Checklist",
+            WidgetKind::Spotify => "Spotify",
+            WidgetKind::Iphone => "iPhone 11",
+            WidgetKind::Focus => "Focus",
+            WidgetKind::Controls => "Controls",
+            WidgetKind::System => "System",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            WidgetKind::Checklist => "Todo",
+            WidgetKind::Spotify => "Spotify",
+            WidgetKind::Iphone => "iPhone",
+            WidgetKind::Focus => "Focus",
+            WidgetKind::Controls => "Controls",
+            WidgetKind::System => "System",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinMode {
+    Desktop,
+    Top,
+}
+
+impl Default for PinMode {
+    fn default() -> Self {
+        PinMode::Top
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DayProgress {
+    #[serde(default)]
+    pub protein: u32,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub study: f32,
+    #[serde(default)]
+    pub gym: bool,
+    #[serde(default)]
+    pub noporn: bool,
+    #[serde(default)]
+    pub sleep: bool,
+}
+
+impl DayProgress {
+    pub fn completed_count(&self) -> usize {
+        let mut n = 0;
+        if self.protein >= 100 {
+            n += 1;
+        }
+        if self.steps >= 10 {
+            n += 1;
+        }
+        if self.study >= 5.99 {
+            n += 1;
+        }
+        if self.gym {
+            n += 1;
+        }
+        if self.noporn {
+            n += 1;
+        }
+        if self.sleep {
+            n += 1;
+        }
+        n
+    }
+
+    pub fn is_all_done(&self) -> bool {
+        self.completed_count() == 6
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowPos {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppState {
+    #[serde(default)]
+    pub days: BTreeMap<String, DayProgress>,
+    #[serde(default)]
+    pub weeks: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub ball_pos: Option<WindowPos>,
+    #[serde(default)]
+    pub popout_positions: BTreeMap<String, WindowPos>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub pin_mode: PinMode,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            days: BTreeMap::new(),
+            weeks: BTreeMap::new(),
+            ball_pos: None,
+            popout_positions: BTreeMap::new(),
+            locked: false,
+            pin_mode: PinMode::Top,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyState {
+    #[serde(default)]
+    days: BTreeMap<String, DayProgress>,
+    #[serde(default)]
+    weeks: BTreeMap<String, u32>,
+    #[serde(rename = "orbX")]
+    orb_x: Option<i32>,
+    #[serde(rename = "orbY")]
+    orb_y: Option<i32>,
+    x: Option<i32>,
+    y: Option<i32>,
+    #[serde(default)]
+    locked: bool,
+    #[serde(rename = "pinMode")]
+    pin_mode: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusTimerState {
+    pub preset_mins: u32,
+    pub remaining_secs: u32,
+    pub running: bool,
+}
+
+impl Default for FocusTimerState {
+    fn default() -> Self {
+        Self {
+            preset_mins: 25,
+            remaining_secs: 25 * 60,
+            running: false,
+        }
+    }
+}
+
+impl FocusTimerState {
+    pub fn set_preset(&mut self, mins: u32) {
+        self.preset_mins = mins.max(1);
+        self.remaining_secs = self.preset_mins * 60;
+        self.running = false;
+    }
+
+    pub fn toggle_run(&mut self) {
+        if self.remaining_secs == 0 {
+            self.remaining_secs = self.preset_mins * 60;
+        }
+        self.running = !self.running;
+    }
+
+    pub fn reset(&mut self) {
+        self.running = false;
+        self.remaining_secs = self.preset_mins * 60;
+    }
+
+    /// Advance timer by 1 second. Returns `Some(preset_mins)` when it hits 00:00.
+    pub fn tick_one_sec(&mut self) -> Option<u32> {
+        if !self.running {
+            return None;
+        }
+        if self.remaining_secs > 1 {
+            self.remaining_secs -= 1;
+            None
+        } else {
+            self.remaining_secs = 0;
+            self.running = false;
+            Some(self.preset_mins)
+        }
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        let total = (self.preset_mins * 60).max(1) as f32;
+        (1.0 - (self.remaining_secs as f32 / total)).clamp(0.0, 1.0)
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".config/glass-assist/state.json")
+}
+
+pub fn default_legacy_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".config/daily-glass-widget/state.json")
+}
+
+pub fn today_key() -> String {
+    Local::now().date_naive().format("%Y-%m-%d").to_string()
+}
+
+pub fn week_key_for(date: NaiveDate) -> String {
+    let iso = date.iso_week();
+    format!("{}-W{:02}", iso.year(), iso.week())
+}
+
+pub fn current_week_key() -> String {
+    week_key_for(Local::now().date_naive())
+}
+
+impl AppState {
+    pub fn load_or_migrate(config_path: &Path, legacy_path: &Path) -> Self {
+        if config_path.exists() {
+            if let Ok(raw) = fs::read_to_string(config_path) {
+                if let Ok(st) = serde_json::from_str::<AppState>(&raw) {
+                    return st;
+                }
+            }
+            return AppState::default();
+        }
+
+        if legacy_path.exists() {
+            if let Ok(raw) = fs::read_to_string(legacy_path) {
+                if let Ok(leg) = serde_json::from_str::<LegacyState>(&raw) {
+                    let ball_pos = match (leg.orb_x, leg.orb_y) {
+                        (Some(x), Some(y)) => Some(WindowPos { x, y }),
+                        _ => match (leg.x, leg.y) {
+                            (Some(x), Some(y)) => Some(WindowPos { x, y }),
+                            _ => None,
+                        },
+                    };
+                    let pin_mode = match leg.pin_mode.as_deref() {
+                        Some("desktop") => PinMode::Desktop,
+                        _ => PinMode::Top,
+                    };
+                    let migrated = AppState {
+                        days: leg.days,
+                        weeks: leg.weeks,
+                        ball_pos,
+                        popout_positions: BTreeMap::new(),
+                        locked: leg.locked,
+                        pin_mode,
+                    };
+                    let _ = migrated.save_atomic(config_path);
+                    return migrated;
+                }
+            }
+        }
+
+        AppState::default()
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let data = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into());
+        fs::write(&tmp, data)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn today_mut(&mut self) -> &mut DayProgress {
+        self.days.entry(today_key()).or_default()
+    }
+
+    pub fn today(&self) -> DayProgress {
+        self.days.get(&today_key()).cloned().unwrap_or_default()
+    }
+
+    pub fn toggle_task(&mut self, id: &str) {
+        let d = self.today_mut();
+        match id {
+            "protein" => d.protein = if d.protein >= 100 { 0 } else { 100 },
+            "steps" => d.steps = if d.steps >= 10 { 0 } else { 10 },
+            "study" => d.study = if d.study >= 5.99 { 0.0 } else { 6.0 },
+            "gym" => d.gym = !d.gym,
+            "noporn" => d.noporn = !d.noporn,
+            "sleep" => d.sleep = !d.sleep,
+            _ => {}
+        }
+    }
+
+    pub fn step_task(&mut self, id: &str, delta: i32) {
+        let d = self.today_mut();
+        match id {
+            "protein" => {
+                if delta > 0 && d.protein >= 100 {
+                    d.protein = 0;
+                } else {
+                    d.protein = (d.protein as i32 + delta).clamp(0, 100) as u32;
+                }
+            }
+            "steps" => {
+                if delta > 0 && d.steps >= 10 {
+                    d.steps = 0;
+                } else {
+                    d.steps = (d.steps as i32 + delta).clamp(0, 10) as u32;
+                }
+            }
+            "study" => {
+                if delta > 0 && d.study >= 5.99 {
+                    d.study = 0.0;
+                } else {
+                    d.study = (d.study + delta as f32).clamp(0.0, 6.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn credit_study_minutes(&mut self, mins: u32) {
+        let d = self.today_mut();
+        let added = mins as f32 / 60.0;
+        d.study = ((d.study + added) * 100.0).round() / 100.0;
+        if d.study > 6.0 {
+            d.study = 6.0;
+        }
+    }
+
+    pub fn weekly_km(&self) -> u32 {
+        *self.weeks.get(&current_week_key()).unwrap_or(&0)
+    }
+
+    pub fn step_weekly_km(&mut self, delta: i32) {
+        let wk = current_week_key();
+        let entry = self.weeks.entry(wk).or_insert(0);
+        if delta > 0 && *entry >= 10 {
+            *entry = 0;
+        } else {
+            *entry = (*entry as i32 + delta).clamp(0, 10) as u32;
+        }
+    }
+
+    pub fn toggle_weekly_km(&mut self) {
+        let wk = current_week_key();
+        let entry = self.weeks.entry(wk).or_insert(0);
+        *entry = if *entry >= 10 { 0 } else { 10 };
+    }
+
+    pub fn reset_today(&mut self) {
+        self.days.insert(today_key(), DayProgress::default());
+    }
+
+    pub fn daily_completed_count(&self) -> usize {
+        self.today().completed_count()
+    }
+
+    pub fn compute_streak_from(&self, today: NaiveDate) -> u32 {
+        let mut streak = 0u32;
+        let today_str = today.format("%Y-%m-%d").to_string();
+        if self.days.get(&today_str).is_some_and(|d| d.is_all_done()) {
+            streak += 1;
+        }
+        let mut cursor = today;
+        while let Some(prev) = cursor.pred_opt() {
+            cursor = prev;
+            let k = cursor.format("%Y-%m-%d").to_string();
+            if self.days.get(&k).is_some_and(|d| d.is_all_done()) {
+                streak += 1;
+            } else {
+                break;
+            }
+        }
+        streak
+    }
+
+    pub fn compute_streak(&self) -> u32 {
+        self.compute_streak_from(Local::now().date_naive())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("glass-assist-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_legacy_migration_preserves_days_weeks_and_positions() {
+        let dir = tmp_dir("migrate");
+        let legacy = dir.join("legacy.json");
+        let current = dir.join("state.json");
+        fs::write(
+            &legacy,
+            r#"{
+              "days": {
+                "2026-12-29": {"protein": 100, "steps": 10, "study": 6, "gym": true, "noporn": true, "sleep": true},
+                "2026-12-30": {"protein": 75, "steps": 4, "study": 2.5, "gym": false}
+              },
+              "weeks": {"2026-W53": 6},
+              "orbX": 3716,
+              "orbY": 38,
+              "locked": true,
+              "pinMode": "desktop"
+            }"#,
+        )
+        .unwrap();
+
+        let st = AppState::load_or_migrate(&current, &legacy);
+        assert_eq!(st.days["2026-12-29"].protein, 100);
+        assert!(st.days["2026-12-29"].is_all_done());
+        assert!((st.days["2026-12-30"].study - 2.5).abs() < 0.01);
+        assert_eq!(st.weeks["2026-W53"], 6);
+        assert_eq!(st.ball_pos, Some(WindowPos { x: 3716, y: 38 }));
+        assert!(st.locked);
+        assert_eq!(st.pin_mode, PinMode::Desktop);
+        assert!(current.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_state_falls_back_cleanly() {
+        let dir = tmp_dir("corrupt");
+        let current = dir.join("state.json");
+        let legacy = dir.join("none.json");
+        fs::write(&current, "{broken json!!!").unwrap();
+
+        let st = AppState::load_or_migrate(&current, &legacy);
+        assert!(st.days.is_empty());
+        assert_eq!(st.pin_mode, PinMode::Top);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_daily_tasks_steppers_toggle_and_streak() {
+        let mut st = AppState::default();
+        st.step_task("protein", 25);
+        st.step_task("protein", 25);
+        assert_eq!(st.today().protein, 50);
+        st.step_task("protein", -25);
+        assert_eq!(st.today().protein, 25);
+        st.toggle_task("protein");
+        assert_eq!(st.today().protein, 100);
+
+        st.toggle_task("steps");
+        st.toggle_task("study");
+        st.toggle_task("gym");
+        st.toggle_task("noporn");
+        st.toggle_task("sleep");
+        assert_eq!(st.daily_completed_count(), 6);
+
+        let today = Local::now().date_naive();
+        let yest = today.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+        st.days.insert(
+            yest,
+            DayProgress {
+                protein: 100,
+                steps: 10,
+                study: 6.0,
+                gym: true,
+                noporn: true,
+                sleep: true,
+            },
+        );
+        assert_eq!(st.compute_streak_from(today), 2);
+    }
+
+    #[test]
+    fn test_focus_timer_credits_study_hours() {
+        let mut st = AppState::default();
+        let mut timer = FocusTimerState::default();
+        timer.set_preset(25);
+        timer.toggle_run();
+        timer.remaining_secs = 1;
+        let finished = timer.tick_one_sec();
+        assert_eq!(finished, Some(25));
+        assert!(!timer.running);
+        st.credit_study_minutes(25);
+        assert!((st.today().study - (25.0 / 60.0)).abs() < 0.01);
+
+        st.credit_study_minutes(60 * 10);
+        assert!((st.today().study - 6.0).abs() < 0.01);
+        assert_eq!(st.today().completed_count(), 1);
+    }
+
+    #[test]
+    fn test_reset_today_keeps_history_and_weekly_run() {
+        let mut st = AppState::default();
+        st.days.insert(
+            "2026-12-01".to_string(),
+            DayProgress {
+                gym: true,
+                ..Default::default()
+            },
+        );
+        st.toggle_task("gym");
+        st.step_weekly_km(4);
+        assert_eq!(st.weekly_km(), 4);
+
+        st.reset_today();
+        assert!(!st.today().gym);
+        assert_eq!(st.weekly_km(), 4);
+        assert!(st.days["2026-12-01"].gym);
+    }
+}
