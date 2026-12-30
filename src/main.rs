@@ -25,8 +25,9 @@ use glass_assist::state::{
 };
 use glass_assist::wallpaper::WallpaperCache;
 use glass_assist::x11_window::{
-    clamp_to_workarea, compute_transition_pos, UiEvent, X11Manager, BALL_GUTTER, BALL_WIN_H,
-    BALL_WIN_W, HUB_GUTTER,
+    canvas_pos_for_ball, choose_hub_anchor, clamp_to_workarea, hub_mode_input_rect,
+    hub_mode_offset, HubAnchor, UiEvent, X11Manager, BALL_GUTTER, BALL_WIN_H, BALL_WIN_W,
+    HUB_CANVAS_H, HUB_CANVAS_W, HUB_GUTTER,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -168,6 +169,37 @@ fn hub_radius(mode: HubMode) -> f32 {
     }
 }
 
+/// Place a mode pixmap cleanly inside the fixed `HUB_CANVAS_W × HUB_CANVAS_H` canvas.
+fn compose_onto_hub_canvas(src: &Pixmap, off_x: i32, off_y: i32) -> Pixmap {
+    let mut canvas = Pixmap::new(HUB_CANVAS_W as u32, HUB_CANVAS_H as u32).unwrap();
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+    let sdata = src.data();
+    let ddata = canvas.data_mut();
+    let y0 = off_y.max(0);
+    let y1 = (off_y + sh).min(HUB_CANVAS_H);
+    let x0 = off_x.max(0);
+    let x1 = (off_x + sw).min(HUB_CANVAS_W);
+    if x0 < x1 && y0 < y1 {
+        let copy_bytes = ((x1 - x0) * 4) as usize;
+        for dy in y0..y1 {
+            let sy = dy - off_y;
+            let s_idx = ((sy * sw + (x0 - off_x)) * 4) as usize;
+            let d_idx = ((dy * HUB_CANVAS_W + x0) * 4) as usize;
+            ddata[d_idx..d_idx + copy_bytes].copy_from_slice(&sdata[s_idx..s_idx + copy_bytes]);
+        }
+    }
+    canvas
+}
+
+fn shift_hitboxes(mut hits: Vec<Hitbox>, dx: f32, dy: f32) -> Vec<Hitbox> {
+    for h in &mut hits {
+        h.x += dx;
+        h.y += dy;
+    }
+    hits
+}
+
 fn toggle_autostart_file() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let path = PathBuf::from(&home).join(".config/autostart/glass-assist.desktop");
@@ -213,24 +245,31 @@ fn main() {
     );
 
     let mut hub_mode = HubMode::Ball;
-    let init_pos = state.ball_pos.unwrap_or_else(|| {
+    let init_ball = state.ball_pos.unwrap_or_else(|| {
         let pm = x11.primary_monitor;
         WindowPos {
             x: pm.x + pm.w - BALL_WIN_W - 22,
             y: pm.y + 36,
         }
     });
-    let init_mon = x11.monitor_for_point(init_pos.x, init_pos.y);
-    let (ix, iy) = clamp_to_workarea(init_pos.x, init_pos.y, BALL_WIN_W, BALL_WIN_H, init_mon);
-    state.ball_pos = Some(WindowPos { x: ix, y: iy });
+    let init_mon = x11.monitor_for_point(init_ball.x, init_ball.y);
+    let (ibx, iby) = clamp_to_workarea(init_ball.x, init_ball.y, BALL_WIN_W, BALL_WIN_H, init_mon);
+    let mut hub_anchor = choose_hub_anchor(ibx, iby, init_mon);
+    let (canvas_x, canvas_y) = canvas_pos_for_ball(ibx, iby, hub_anchor, init_mon);
+    let (ball_ox, ball_oy) = hub_mode_offset(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
+    state.ball_pos = Some(WindowPos {
+        x: canvas_x + ball_ox,
+        y: canvas_y + ball_oy,
+    });
     let _ = state.save_atomic(&config_path);
 
+    // Fixed 404×538 transparent hub canvas: NEVER resizes or moves on open/close/switch!
     let hub_win = match x11.create_window(
         "Glass Assist",
-        ix,
-        iy,
-        BALL_WIN_W as u16,
-        BALL_WIN_H as u16,
+        canvas_x,
+        canvas_y,
+        HUB_CANVAS_W as u16,
+        HUB_CANVAS_H as u16,
         state.pin_mode,
     ) {
         Ok(w) => w,
@@ -239,6 +278,8 @@ fn main() {
             return;
         }
     };
+    let (ix, iy, iw, ih) = hub_mode_input_rect(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
+    x11.set_input_rect(hub_win, ix, iy, iw, ih);
 
     let wake = Arc::new(WakePipe::new());
     let (bg_ev_tx, bg_ev_rx) = std_mpsc::channel::<BgEvent>();
@@ -343,17 +384,14 @@ fn main() {
     ui_states.insert(hub_win, WindowUiState::new());
     let mut popouts: HashMap<Window, WidgetKind> = HashMap::new();
 
-    let mut ball_anchor_pos: Option<WindowPos> = Some(WindowPos { x: ix, y: iy });
-    let mut expanded_dragged = false;
     let mut ball_press_root: Option<(i32, i32)> = None;
     let mut ball_drag_started = false;
+    let mut ignore_next_reanchor = false;
 
-    let mut last_hub_pm: Option<Pixmap> = None;
     let mut active_anim: Option<TransitionAnim> = None;
     let mut pending_anim_hits: Option<Vec<Hitbox>> = None;
 
     let mut reset_confirm_until: Option<Instant> = None;
-    let mut pending_move_assert: Option<(Instant, Window, i32, i32)> = None;
     let mut last_sys_sample = Instant::now();
     let mut last_day_key = today_key();
     let mut last_wp_check = Instant::now();
@@ -365,12 +403,9 @@ fn main() {
                                 state: &mut AppState,
                                 ui_states: &mut HashMap<Window, WindowUiState>,
                                 hub_mode: &mut HubMode,
-                                ball_anchor_pos: &mut Option<WindowPos>,
-                                expanded_dragged: &mut bool,
-                                last_hub_pm: &mut Option<Pixmap>,
+                                hub_anchor: HubAnchor,
                                 active_anim: &mut Option<TransitionAnim>,
                                 pending_anim_hits: &mut Option<Vec<Hitbox>>,
-                                pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
                                 dirty: &mut Vec<Window>,
                                 media: &MediaSnapshot,
                                 ancs: &AncsSnapshot,
@@ -385,51 +420,12 @@ fn main() {
         let (cur_w, cur_h, cur_gutter) = hub_dims(prev_mode);
         let (next_w, next_h, next_gutter) = hub_dims(next_mode);
 
-        // If interrupting a running animation, start smoothly from its current visual rect
-        let (cur_x, cur_y, interrupt_rect) = if let Some(prev_anim) = active_anim.take() {
-            let now = Instant::now();
-            let rect_in_prev_stage = prev_anim.current_rect(now);
-            let abs_rect = AnimRect {
-                x: prev_anim.stage_win_x as f32 + rect_in_prev_stage.x,
-                y: prev_anim.stage_win_y as f32 + rect_in_prev_stage.y,
-                w: rect_in_prev_stage.w,
-                h: rect_in_prev_stage.h,
-                r: rect_in_prev_stage.r,
-            };
-            (prev_anim.target_win_x, prev_anim.target_win_y, Some(abs_rect))
-        } else {
-            let (qx, qy) = x11.query_window_pos(hub_win).unwrap_or_else(|| {
-                let p = state.ball_pos.unwrap_or(WindowPos { x: 100, y: 100 });
-                (p.x, p.y)
-            });
-            (qx, qy, None)
-        };
+        let (from_ox, from_oy) = hub_mode_offset(hub_anchor, cur_w, cur_h, cur_gutter);
+        let (to_ox, to_oy) = hub_mode_offset(hub_anchor, next_w, next_h, next_gutter);
 
-        if prev_mode == HubMode::Ball {
-            *ball_anchor_pos = Some(WindowPos { x: cur_x, y: cur_y });
-            *expanded_dragged = false;
-        }
-
-        let mon = x11.monitor_for_point(cur_x + cur_w / 2, cur_y + 40);
-        let (nx, ny) = if next_mode == HubMode::Ball && !*expanded_dragged {
-            if let Some(anchor) = *ball_anchor_pos {
-                let amon = x11.monitor_for_point(anchor.x + BALL_WIN_W / 2, anchor.y + BALL_WIN_H / 2);
-                clamp_to_workarea(anchor.x, anchor.y, BALL_WIN_W, BALL_WIN_H, amon)
-            } else {
-                compute_transition_pos(cur_x, cur_y, cur_w, cur_gutter, next_w, next_h, next_gutter, mon)
-            }
-        } else {
-            compute_transition_pos(cur_x, cur_y, cur_w, cur_gutter, next_w, next_h, next_gutter, mon)
-        };
+        let interrupt_rect = active_anim.take().map(|prev| prev.current_rect(Instant::now()));
 
         *hub_mode = next_mode;
-        if next_mode == HubMode::Ball {
-            *ball_anchor_pos = Some(WindowPos { x: nx, y: ny });
-            *expanded_dragged = false;
-            state.ball_pos = Some(WindowPos { x: nx, y: ny });
-            let _ = state.save_atomic(&config_path);
-        }
-
         let prev_scroll = ui_states.get(&hub_win).map(|u| u.scroll_idx).unwrap_or(0);
         if let Some(u) = ui_states.get_mut(&hub_win) {
             u.hover_id = None;
@@ -438,9 +434,21 @@ fn main() {
             u.scroll_idx = 0;
         }
 
-        // Pre-render the resting target snapshot + hitboxes once
-        let target_mon = x11.monitor_for_point(nx + next_w / 2, ny + next_h / 2);
-        let (to_pm, to_hits) = render_hub_mode(
+        // Update XShape clickable input region immediately (ZERO window resize or move!)
+        let (ix, iy, iw, ih) = hub_mode_input_rect(hub_anchor, next_w, next_h, next_gutter);
+        x11.set_input_rect(hub_win, ix, iy, iw, ih);
+
+        let (win_x, win_y) = x11
+            .windows
+            .get(&hub_win)
+            .map(|mw| (mw.x, mw.y))
+            .unwrap_or((0, 0));
+        let mon = x11.monitor_for_point(win_x + HUB_CANVAS_W / 2, win_y + HUB_CANVAS_H / 2);
+        let canvas_rel_x = (win_x - mon.x) as f32;
+        let canvas_rel_y = (win_y - mon.y) as f32;
+
+        // Pre-render the exact resting 404×538 target snapshot + shifted hitboxes once
+        let (to_raw_pm, to_raw_hits) = render_hub_mode(
             next_mode,
             &fonts,
             wp,
@@ -455,9 +463,11 @@ fn main() {
             None,
             None,
             false,
-            (nx - target_mon.x) as f32,
-            (ny - target_mon.y) as f32,
+            canvas_rel_x + to_ox as f32,
+            canvas_rel_y + to_oy as f32,
         );
+        let to_pm = compose_onto_hub_canvas(&to_raw_pm, to_ox, to_oy);
+        let to_hits = shift_hitboxes(to_raw_hits, to_ox as f32, to_oy as f32);
 
         let kind = match (prev_mode, next_mode) {
             (HubMode::Ball, _) => TransitionKind::ExpandFromBall,
@@ -467,42 +477,21 @@ fn main() {
         };
 
         if animations_enabled {
-            let stage_x = cur_x.min(nx);
-            let stage_y = cur_y.min(ny);
-            let stage_r = (cur_x + cur_w).max(nx + next_w);
-            let stage_b = (cur_y + cur_h).max(ny + next_h);
-            let stage_w = (stage_r - stage_x).max(1);
-            let stage_h = (stage_b - stage_y).max(1);
-
-            let from_off = ((cur_x - stage_x) as f32, (cur_y - stage_y) as f32);
-            let to_off = ((nx - stage_x) as f32, (ny - stage_y) as f32);
-
-            let from_rect = if let Some(abs_r) = interrupt_rect {
-                AnimRect {
-                    x: abs_r.x - stage_x as f32,
-                    y: abs_r.y - stage_y as f32,
-                    w: abs_r.w,
-                    h: abs_r.h,
-                    r: abs_r.r,
-                }
-            } else {
-                AnimRect {
-                    x: from_off.0 + cur_gutter as f32,
-                    y: from_off.1 + cur_gutter as f32,
-                    w: (cur_w - cur_gutter * 2) as f32,
-                    h: (cur_h - cur_gutter * 2) as f32,
-                    r: hub_radius(prev_mode),
-                }
-            };
+            let from_rect = interrupt_rect.unwrap_or(AnimRect {
+                x: (from_ox + cur_gutter) as f32,
+                y: (from_oy + cur_gutter) as f32,
+                w: (cur_w - cur_gutter * 2) as f32,
+                h: (cur_h - cur_gutter * 2) as f32,
+                r: hub_radius(prev_mode),
+            });
             let to_rect = AnimRect {
-                x: to_off.0 + next_gutter as f32,
-                y: to_off.1 + next_gutter as f32,
+                x: (to_ox + next_gutter) as f32,
+                y: (to_oy + next_gutter) as f32,
                 w: (next_w - next_gutter * 2) as f32,
                 h: (next_h - next_gutter * 2) as f32,
                 r: hub_radius(next_mode),
             };
 
-            // Render pure foreground layers (no slab/shadow) so the single morphing shell never double-blends
             let (from_content, _) = render_without_shell(|| {
                 render_hub_mode(
                     prev_mode,
@@ -545,12 +534,11 @@ fn main() {
             });
 
             let duration_ms = match kind {
-                TransitionKind::ExpandFromBall => 270,
-                TransitionKind::CollapseToBall => 240,
-                TransitionKind::SlideForward | TransitionKind::SlideBack => 255,
+                TransitionKind::ExpandFromBall => 260,
+                TransitionKind::CollapseToBall => 235,
+                TransitionKind::SlideForward | TransitionKind::SlideBack => 240,
             };
 
-            let stage_mon = x11.monitor_for_point(stage_x + stage_w / 2, stage_y + stage_h / 2);
             let mut anim = TransitionAnim::new(
                 kind,
                 from_content,
@@ -558,116 +546,94 @@ fn main() {
                 to_pm,
                 from_rect,
                 to_rect,
-                from_off,
-                to_off,
-                stage_w as u32,
-                stage_h as u32,
-                stage_x,
-                stage_y,
-                nx,
-                ny,
-                next_w as u16,
-                next_h as u16,
+                (from_ox as f32, from_oy as f32),
+                (to_ox as f32, to_oy as f32),
+                HUB_CANVAS_W as u32,
+                HUB_CANVAS_H as u32,
                 Duration::from_millis(duration_ms),
                 wp,
-                (stage_x - stage_mon.x) as f32,
-                (stage_y - stage_mon.y) as f32,
+                canvas_rel_x,
+                canvas_rel_y,
             );
 
-            // Resize/position stage atomically ONLY if stage differs from current window geometry
-            let cur_win_differs = x11
-                .windows
-                .get(&hub_win)
-                .map(|mw| {
-                    mw.x != stage_x
-                        || mw.y != stage_y
-                        || mw.w != stage_w as u16
-                        || mw.h != stage_h as u16
-                })
-                .unwrap_or(true);
-            if cur_win_differs {
-                x11.configure_geometry(hub_win, stage_x, stage_y, stage_w as u16, stage_h as u16);
-            }
-
-            // Immediately draw frame 0 so the window is never blank while the clock starts
+            // Present frame 0 atomically via MIT-SHM + X11 Present (VSync-locked!)
             let start_now = Instant::now();
             anim.started_at = start_now;
+            anim.last_present_at = start_now;
             anim.render_into_buffer(start_now);
-            x11.blit_pixmap(hub_win, anim.current_frame());
+            let serial = x11.blit_pixmap(hub_win, anim.current_frame());
+            anim.awaiting_vsync_serial = serial;
             anim.next_frame_at = start_now + FRAME_INTERVAL;
 
+            // Keep target hitboxes active immediately so fast clicks work without lag
+            if let Some(u) = ui_states.get_mut(&hub_win) {
+                u.hitboxes = to_hits.clone();
+            }
             *pending_anim_hits = Some(to_hits);
             *active_anim = Some(anim);
-            *pending_move_assert = None;
             return;
         }
 
-        // Reduced-motion / instant path
-        x11.configure_geometry(hub_win, nx, ny, next_w as u16, next_h as u16);
-        *pending_move_assert = None;
+        // Reduced-motion / instant path (still zero-resize + atomic SHM Present!)
         if let Some(u) = ui_states.get_mut(&hub_win) {
             u.hitboxes = to_hits;
         }
-        *last_hub_pm = Some(to_pm);
-        mark_dirty(dirty, hub_win);
+        x11.blit_pixmap(hub_win, &to_pm);
+        dirty.retain(|&w| w != hub_win);
     };
 
     while !should_quit {
-        // 1. Advance active 60fps morph transition strictly on fixed 16.67ms cadence
+        // 1. Advance active VSync-locked transition (1 frame per Mutter VSync, 0 resizes!)
         if let Some(mut anim) = active_anim.take() {
             let now = Instant::now();
-            let hub_exposed = dirty_windows.contains(&hub_win);
-            if now >= anim.next_frame_at {
+            let vsync_ready = match anim.awaiting_vsync_serial {
+                None => now >= anim.next_frame_at,
+                // Safety watchdog if XWayland skips a PresentCompleteNotify while occluded
+                Some(_) => now.duration_since(anim.last_present_at) >= Duration::from_millis(28),
+            };
+
+            if vsync_ready {
                 let finished = anim.render_into_buffer(now);
                 if finished {
-                    let needs_resize = anim.stage_w != anim.target_win_w as u32
-                        || anim.stage_h != anim.target_win_h as u32
-                        || anim.stage_win_x != anim.target_win_x
-                        || anim.stage_win_y != anim.target_win_y;
-                    let tx = anim.target_win_x;
-                    let ty = anim.target_win_y;
-                    let tw = anim.target_win_w;
-                    let th = anim.target_win_h;
                     let final_pm = anim.into_target_pm();
-                    if needs_resize {
-                        x11.configure_geometry(hub_win, tx, ty, tw, th);
-                    }
                     if let Some(hits) = pending_anim_hits.take() {
                         if let Some(u) = ui_states.get_mut(&hub_win) {
                             u.hitboxes = hits;
                         }
                     }
                     x11.blit_pixmap(hub_win, &final_pm);
-                    last_hub_pm = Some(final_pm);
                 } else {
-                    x11.blit_pixmap(hub_win, anim.current_frame());
-                    anim.next_frame_at = advance_frame_deadline(anim.next_frame_at, Instant::now());
+                    let serial = x11.blit_pixmap(hub_win, anim.current_frame());
+                    let after = Instant::now();
+                    anim.awaiting_vsync_serial = serial;
+                    anim.last_present_at = after;
+                    anim.next_frame_at = advance_frame_deadline(anim.next_frame_at, after);
                     active_anim = Some(anim);
                 }
             } else {
-                if hub_exposed {
-                    // Re-blit already-rendered current frame on X11 Expose without jittering cadence
-                    x11.blit_pixmap(hub_win, anim.current_frame());
-                }
                 active_anim = Some(anim);
             }
-            // Clear hub from static dirty queue while animation owns hub drawing
             dirty_windows.retain(|&w| w != hub_win);
         }
 
+        // 2. Render dirty static windows
         for win in dirty_windows.drain(..) {
             let Some(mw) = x11.windows.get(&win) else {
                 continue;
             };
-            let mon = x11.monitor_for_point(mw.x + mw.w as i32 / 2, mw.y + mw.h as i32 / 2);
-            let win_rel_x = (mw.x - mon.x) as f32;
-            let win_rel_y = (mw.y - mon.y) as f32;
+            let (wx, wy, ww, wh) = (mw.x, mw.y, mw.w as i32, mw.h as i32);
+            let mon = x11.monitor_for_point(wx + ww / 2, wy + wh / 2);
+            let win_rel_x = (wx - mon.x) as f32;
+            let win_rel_y = (wy - mon.y) as f32;
             let u = ui_states.entry(win).or_insert_with(WindowUiState::new);
             let hover_ref = u.hover_id.as_deref();
             let press_ref = u.pressed_id.as_deref();
 
             let (pm, hits) = if win == hub_win {
-                let res = render_hub_mode(
+                let (mw_m, mh_m, mg_m) = hub_dims(hub_mode);
+                let (ox, oy) = hub_mode_offset(hub_anchor, mw_m, mh_m, mg_m);
+                let local_ptr = u.pointer.map(|(px, py)| (px - ox as f32, py - oy as f32));
+                let (raw_pm, raw_hits) = render_hub_mode(
                     hub_mode,
                     &fonts,
                     &wp,
@@ -680,13 +646,15 @@ fn main() {
                     u.scroll_idx,
                     hover_ref,
                     press_ref,
-                    u.pointer,
+                    local_ptr,
                     ball_drag_started,
-                    win_rel_x,
-                    win_rel_y,
+                    win_rel_x + ox as f32,
+                    win_rel_y + oy as f32,
                 );
-                last_hub_pm = Some(res.0.clone());
-                res
+                (
+                    compose_onto_hub_canvas(&raw_pm, ox, oy),
+                    shift_hitboxes(raw_hits, ox as f32, oy as f32),
+                )
             } else if let Some(&kind) = popouts.get(&win) {
                 render_widget_kind(
                     kind,
@@ -714,20 +682,20 @@ fn main() {
             x11.blit_pixmap(win, &pm);
         }
 
-        // 2. Adaptive poll timeout (16ms = 60fps ONLY during active transition; 30s = 0.0% idle CPU!)
+        // 3. Adaptive poll timeout (wakes instantaneously on X11 PresentComplete VSync!)
         let sys_visible = hub_mode == HubMode::Widget(WidgetKind::System)
             || popouts.values().any(|k| *k == WidgetKind::System);
 
         let timeout_ms: i32 = if let Some(ref anim) = active_anim {
-            let rem = anim
-                .next_frame_at
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
-            rem.clamp(1, 17)
-        } else if let Some((when, _, _, _)) = pending_move_assert {
-            when.saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(5, 45) as i32
+            if anim.awaiting_vsync_serial.is_some() {
+                // Wakes immediately on PresentCompleteNotify; 28ms watchdog prevents hangs
+                28
+            } else {
+                anim.next_frame_at
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 17) as i32
+            }
         } else if focus_timer.running || reset_confirm_until.is_some() {
             250
         } else if sys_visible {
@@ -755,16 +723,8 @@ fn main() {
             wake.drain();
         }
 
-        // 3. Process timers & periodic checks
+        // 4. Process timers & periodic checks
         let now = Instant::now();
-        if let Some((when, win, tx, ty)) = pending_move_assert {
-            if now >= when {
-                pending_move_assert = None;
-                x11.move_window(win, tx, ty);
-                mark_dirty(&mut dirty_windows, win);
-            }
-        }
-
         if let Some(until) = reset_confirm_until {
             if now >= until {
                 reset_confirm_until = None;
@@ -808,7 +768,7 @@ fn main() {
             }
         }
 
-        // 4. Drain background D-Bus events
+        // 5. Drain background D-Bus events
         while let Ok(ev) = bg_ev_rx.try_recv() {
             match ev {
                 BgEvent::Media(snap) => {
@@ -831,11 +791,21 @@ fn main() {
                         HubMode::Ball
                     };
                     start_transition(
-                        next, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
-                        &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
-                        &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
-                        &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
-                        reset_confirm_until.is_some(), &wp,
+                        next,
+                        &mut x11,
+                        &mut state,
+                        &mut ui_states,
+                        &mut hub_mode,
+                        hub_anchor,
+                        &mut active_anim,
+                        &mut pending_anim_hits,
+                        &mut dirty_windows,
+                        &media,
+                        &ancs,
+                        &sys_snap,
+                        &focus_timer,
+                        reset_confirm_until.is_some(),
+                        &wp,
                     );
                 }
                 BgEvent::Tray(TrayEvent::TogglePin) => {
@@ -855,17 +825,21 @@ fn main() {
                 }
                 BgEvent::Tray(TrayEvent::ResetPosition) => {
                     let pm = x11.primary_monitor;
-                    let (w, _, _) = hub_dims(hub_mode);
-                    let rx = pm.x + pm.w - w - 22;
-                    let ry = pm.y + 36;
-                    x11.move_window(hub_win, rx, ry);
-                    if hub_mode == HubMode::Ball {
-                        ball_anchor_pos = Some(WindowPos { x: rx, y: ry });
-                        state.ball_pos = Some(WindowPos { x: rx, y: ry });
-                        let _ = state.save_atomic(&config_path);
-                    } else {
-                        expanded_dragged = true;
-                    }
+                    hub_anchor = HubAnchor::default();
+                    let bx = pm.x + pm.w - BALL_WIN_W - 22;
+                    let by = pm.y + 36;
+                    let (cx, cy) = canvas_pos_for_ball(bx, by, hub_anchor, pm);
+                    ignore_next_reanchor = true;
+                    x11.move_window(hub_win, cx, cy);
+                    let (mw_m, mh_m, mg_m) = hub_dims(hub_mode);
+                    let (ix, iy, iw, ih) = hub_mode_input_rect(hub_anchor, mw_m, mh_m, mg_m);
+                    x11.set_input_rect(hub_win, ix, iy, iw, ih);
+                    let (box_x, box_y) = hub_mode_offset(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
+                    state.ball_pos = Some(WindowPos {
+                        x: cx + box_x,
+                        y: cy + box_y,
+                    });
+                    let _ = state.save_atomic(&config_path);
                     mark_dirty(&mut dirty_windows, hub_win);
                 }
                 BgEvent::Tray(TrayEvent::ToggleAutostart) => {
@@ -877,29 +851,69 @@ fn main() {
             }
         }
 
-        // 5. Drain X11 UI events (skip synchronous pos roundtrip during 60fps animation)
+        // 6. Drain X11 UI + VSync Present events
         for ev in x11.drain_events(active_anim.is_some()) {
             match ev {
-                UiEvent::Expose { win } => mark_dirty(&mut dirty_windows, win),
-                UiEvent::Configure { win, x, y, .. } => {
-                    if pending_move_assert.is_none() && active_anim.is_none() {
-                        if win == hub_win && hub_mode == HubMode::Ball {
-                            if state.ball_pos != Some(WindowPos { x, y }) {
-                                ball_anchor_pos = Some(WindowPos { x, y });
-                                state.ball_pos = Some(WindowPos { x, y });
-                                let _ = state.save_atomic(&config_path);
-                            }
-                        } else if win == hub_win && hub_mode != HubMode::Ball {
-                            expanded_dragged = true;
-                        } else if let Some(&kind) = popouts.get(&win) {
-                            let key = kind.key().to_string();
-                            if state.popout_positions.get(&key) != Some(&WindowPos { x, y }) {
-                                state.popout_positions.insert(key, WindowPos { x, y });
-                                let _ = state.save_atomic(&config_path);
+                UiEvent::PresentComplete { win, serial } => {
+                    if win == hub_win {
+                        if let Some(ref mut anim) = active_anim {
+                            if anim.awaiting_vsync_serial == Some(serial) {
+                                // VSync flipped! Render next frame immediately on top of loop.
+                                anim.awaiting_vsync_serial = None;
+                                anim.next_frame_at = Instant::now();
                             }
                         }
                     }
-                    mark_dirty(&mut dirty_windows, win);
+                }
+                UiEvent::Expose { win } => {
+                    if win == hub_win {
+                        if let Some(ref anim) = active_anim {
+                            x11.blit_pixmap(hub_win, anim.current_frame());
+                        } else {
+                            mark_dirty(&mut dirty_windows, win);
+                        }
+                    } else {
+                        mark_dirty(&mut dirty_windows, win);
+                    }
+                }
+                UiEvent::Configure { win, x, y, .. } => {
+                    if win == hub_win && active_anim.is_none() {
+                        let (box_x, box_y) =
+                            hub_mode_offset(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
+                        let ball_x = x + box_x;
+                        let ball_y = y + box_y;
+                        let new_pos = WindowPos { x: ball_x, y: ball_y };
+                        if state.ball_pos != Some(new_pos) {
+                            state.ball_pos = Some(new_pos);
+                            let _ = state.save_atomic(&config_path);
+                        }
+                        if hub_mode == HubMode::Ball && !ignore_next_reanchor {
+                            let mon = x11.monitor_for_point(
+                                ball_x + BALL_WIN_W / 2,
+                                ball_y + BALL_WIN_H / 2,
+                            );
+                            let desired = choose_hub_anchor(ball_x, ball_y, mon);
+                            if desired != hub_anchor {
+                                hub_anchor = desired;
+                                let (ncx, ncy) = canvas_pos_for_ball(ball_x, ball_y, hub_anchor, mon);
+                                ignore_next_reanchor = true;
+                                x11.move_window(hub_win, ncx, ncy);
+                                let (ix, iy, iw, ih) =
+                                    hub_mode_input_rect(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
+                                x11.set_input_rect(hub_win, ix, iy, iw, ih);
+                            }
+                        } else {
+                            ignore_next_reanchor = false;
+                        }
+                        mark_dirty(&mut dirty_windows, win);
+                    } else if let Some(&kind) = popouts.get(&win) {
+                        let key = kind.key().to_string();
+                        if state.popout_positions.get(&key) != Some(&WindowPos { x, y }) {
+                            state.popout_positions.insert(key, WindowPos { x, y });
+                            let _ = state.save_atomic(&config_path);
+                        }
+                        mark_dirty(&mut dirty_windows, win);
+                    }
                 }
                 UiEvent::Motion {
                     win,
@@ -932,8 +946,7 @@ fn main() {
                         let changed = new_hover != u.hover_id;
                         u.hover_id = new_hover;
                         u.pointer = Some((x, y));
-                        // Only redraw on hover target change (massive CPU reduction!)
-                        if changed {
+                        if changed && (win != hub_win || active_anim.is_none()) {
                             mark_dirty(&mut dirty_windows, win);
                         }
                     }
@@ -943,18 +956,30 @@ fn main() {
                         if u.hover_id.is_some() {
                             u.hover_id = None;
                             u.pointer = None;
-                            mark_dirty(&mut dirty_windows, win);
+                            if win != hub_win || active_anim.is_none() {
+                                mark_dirty(&mut dirty_windows, win);
+                            }
                         }
                     }
                 }
                 UiEvent::KeyEscape { win } => {
                     if win == hub_win && hub_mode != HubMode::Ball {
                         start_transition(
-                            HubMode::Ball, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
-                            &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
-                            &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
-                            &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
-                            reset_confirm_until.is_some(), &wp,
+                            HubMode::Ball,
+                            &mut x11,
+                            &mut state,
+                            &mut ui_states,
+                            &mut hub_mode,
+                            hub_anchor,
+                            &mut active_anim,
+                            &mut pending_anim_hits,
+                            &mut dirty_windows,
+                            &media,
+                            &ancs,
+                            &sys_snap,
+                            &focus_timer,
+                            reset_confirm_until.is_some(),
+                            &wp,
                         );
                     } else if popouts.remove(&win).is_some() {
                         ui_states.remove(&win);
@@ -1013,7 +1038,9 @@ fn main() {
                     }
                     if let Some(u) = ui_states.get_mut(&win) {
                         u.pressed_id = hid;
-                        mark_dirty(&mut dirty_windows, win);
+                        if win != hub_win || active_anim.is_none() {
+                            mark_dirty(&mut dirty_windows, win);
+                        }
                     }
                 }
                 UiEvent::ButtonRelease { win, button, x, y, .. } => {
@@ -1033,11 +1060,21 @@ fn main() {
                         }
                         if was_pressed && !was_drag {
                             start_transition(
-                                HubMode::Menu, &mut x11, &mut state, &mut ui_states, &mut hub_mode,
-                                &mut ball_anchor_pos, &mut expanded_dragged, &mut last_hub_pm,
-                                &mut active_anim, &mut pending_anim_hits, &mut pending_move_assert,
-                                &mut dirty_windows, &media, &ancs, &sys_snap, &focus_timer,
-                                reset_confirm_until.is_some(), &wp,
+                                HubMode::Menu,
+                                &mut x11,
+                                &mut state,
+                                &mut ui_states,
+                                &mut hub_mode,
+                                hub_anchor,
+                                &mut active_anim,
+                                &mut pending_anim_hits,
+                                &mut dirty_windows,
+                                &media,
+                                &ancs,
+                                &sys_snap,
+                                &focus_timer,
+                                reset_confirm_until.is_some(),
+                                &wp,
                             );
                         } else {
                             mark_dirty(&mut dirty_windows, win);
@@ -1047,7 +1084,9 @@ fn main() {
 
                     let target = ui_states.get_mut(&win).and_then(|u| u.pressed_id.take());
                     let hit_now = ui_states.get(&win).and_then(|u| u.hit_test(x, y));
-                    mark_dirty(&mut dirty_windows, win);
+                    if win != hub_win || active_anim.is_none() {
+                        mark_dirty(&mut dirty_windows, win);
+                    }
 
                     if let (Some(t), Some(h)) = (target, hit_now) {
                         if t != h {
@@ -1058,6 +1097,7 @@ fn main() {
                             win,
                             hub_win,
                             &mut hub_mode,
+                            hub_anchor,
                             &mut x11,
                             &mut state,
                             &config_path,
@@ -1069,12 +1109,8 @@ fn main() {
                             &mut reset_confirm_until,
                             &bg_cmd_tx,
                             &mut start_transition,
-                            &mut ball_anchor_pos,
-                            &mut expanded_dragged,
-                            &mut last_hub_pm,
                             &mut active_anim,
                             &mut pending_anim_hits,
-                            &mut pending_move_assert,
                             &mut dirty_windows,
                             &media,
                             &ancs,
@@ -1198,6 +1234,7 @@ fn handle_action<F>(
     win: Window,
     hub_win: Window,
     hub_mode: &mut HubMode,
+    hub_anchor: HubAnchor,
     x11: &mut X11Manager,
     state: &mut AppState,
     config_path: &std::path::Path,
@@ -1209,12 +1246,8 @@ fn handle_action<F>(
     reset_confirm_until: &mut Option<Instant>,
     bg_cmd_tx: &tokio_mpsc::UnboundedSender<BgCommand>,
     start_transition: &mut F,
-    ball_anchor_pos: &mut Option<WindowPos>,
-    expanded_dragged: &mut bool,
-    last_hub_pm: &mut Option<Pixmap>,
     active_anim: &mut Option<TransitionAnim>,
     pending_anim_hits: &mut Option<Vec<Hitbox>>,
-    pending_move_assert: &mut Option<(Instant, Window, i32, i32)>,
     dirty: &mut Vec<Window>,
     media: &MediaSnapshot,
     ancs: &AncsSnapshot,
@@ -1226,12 +1259,9 @@ fn handle_action<F>(
         &mut AppState,
         &mut HashMap<Window, WindowUiState>,
         &mut HubMode,
-        &mut Option<WindowPos>,
-        &mut bool,
-        &mut Option<Pixmap>,
+        HubAnchor,
         &mut Option<TransitionAnim>,
         &mut Option<Vec<Hitbox>>,
-        &mut Option<(Instant, Window, i32, i32)>,
         &mut Vec<Window>,
         &MediaSnapshot,
         &AncsSnapshot,
@@ -1244,17 +1274,15 @@ fn handle_action<F>(
     match action {
         "collapse_btn" | "collapse_home" if win == hub_win => {
             start_transition(
-                HubMode::Ball, x11, state, ui_states, hub_mode, ball_anchor_pos,
-                expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
-                pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                HubMode::Ball, x11, state, ui_states, hub_mode, hub_anchor,
+                active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
                 reset_confirm_until.is_some(), wp,
             );
         }
         "back_menu" if win == hub_win => {
             start_transition(
-                HubMode::Menu, x11, state, ui_states, hub_mode, ball_anchor_pos,
-                expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
-                pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                HubMode::Menu, x11, state, ui_states, hub_mode, hub_anchor,
+                active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
                 reset_confirm_until.is_some(), wp,
             );
         }
@@ -1297,9 +1325,8 @@ fn handle_action<F>(
                     }
                 }
                 start_transition(
-                    HubMode::Ball, x11, state, ui_states, hub_mode, ball_anchor_pos,
-                    expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
-                    pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                    HubMode::Ball, x11, state, ui_states, hub_mode, hub_anchor,
+                    active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
                     reset_confirm_until.is_some(), wp,
                 );
             }
@@ -1398,9 +1425,8 @@ fn handle_action<F>(
                         let _ = bg_cmd_tx.send(BgCommand::Ancs(AncsCommand::MarkAllRead));
                     }
                     start_transition(
-                        HubMode::Widget(kind), x11, state, ui_states, hub_mode, ball_anchor_pos,
-                        expanded_dragged, last_hub_pm, active_anim, pending_anim_hits,
-                        pending_move_assert, dirty, media, ancs, sys_snap, focus_timer,
+                        HubMode::Widget(kind), x11, state, ui_states, hub_mode, hub_anchor,
+                        active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
                         reset_confirm_until.is_some(), wp,
                     );
                 }

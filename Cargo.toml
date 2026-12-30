@@ -5,7 +5,7 @@ edition = "2021"
 description = "Low-RAM Liquid Glass Assistive Ball desktop suite for Linux"
 
 [dependencies]
-x11rb = { version = "0.13", features = ["randr"] }
+x11rb = { version = "0.13", features = ["randr", "shape", "shm", "present", "dri3"] }
 tiny-skia = "0.11"
 fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

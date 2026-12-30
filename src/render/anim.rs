@@ -1,4 +1,6 @@
-use crate::render::glass::{draw_glass_slab_rim, draw_soft_shadow, rounded_rect_path};
+use crate::render::glass::{
+    draw_glass_slab_rim, fill_rounded_rect, rounded_rect_path,
+};
 use crate::wallpaper::WallpaperCache;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -94,8 +96,6 @@ pub fn gnome_animations_enabled() -> bool {
 }
 
 /// Pre-bake the frosted white blurred wallpaper backdrop across the stage ONCE per transition.
-/// Matches `draw_glass_slab` pixel-for-pixel (wallpaper + vertical frosted white gradient),
-/// making per-frame frosted shell drawing a fast masked copy (< 0.4ms).
 fn prebake_stage_backdrop(
     wp: &WallpaperCache,
     stage_w: u32,
@@ -113,7 +113,6 @@ fn prebake_stage_backdrop(
     for py in 0..h {
         let fy = py as f32;
         let gy = ((fy - grad_top_y) * inv_h).clamp(0.0, 1.0);
-        // Same gradient stops as draw_glass_slab: (255,255,255,214) -> (246,249,253,206)
         let gr = 255.0 - 9.0 * gy;
         let gg = 255.0 - 6.0 * gy;
         let gb = 255.0 - 2.0 * gy;
@@ -141,36 +140,45 @@ fn prebake_stage_backdrop(
     out
 }
 
+/// Fast 2-layer soft neutral shadow during motion (half the rasterizer cost of 4-layer static shadow).
+fn draw_anim_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    for (spread, dy, alpha) in [(9.0, 4.5, 16u8), (4.0, 2.0, 26u8)] {
+        fill_rounded_rect(
+            pixmap,
+            x - spread,
+            y - spread * 0.55 + dy,
+            w + spread * 2.0,
+            h + spread * 2.0,
+            r + spread * 0.85,
+            [15, 23, 42, alpha],
+        );
+    }
+}
+
 pub struct TransitionAnim {
     pub kind: TransitionKind,
     /// Pure foreground UI of source state (transparent background, zero shell/shadow).
     pub from_content: Pixmap,
     /// Pure foreground UI of target state (transparent background, zero shell/shadow).
     pub to_content: Pixmap,
-    /// Full resting snapshot of target window (returned on completion).
+    /// Full resting snapshot of target hub canvas (returned on completion).
     pub to_pm: Pixmap,
-    /// Visual slab/orb rect inside the `stage` coordinate space at t=0.
+    /// Visual slab/orb rect inside the fixed hub canvas at t=0.
     pub from_rect: AnimRect,
-    /// Visual slab/orb rect inside the `stage` coordinate space at t=1.
+    /// Visual slab/orb rect inside the fixed hub canvas at t=1.
     pub to_rect: AnimRect,
-    /// Offset of `from_content` origin inside the `stage` coordinate space.
+    /// Offset of `from_content` origin inside the fixed hub canvas.
     pub from_pm_offset: (f32, f32),
-    /// Offset of `to_content` origin inside the `stage` coordinate space.
+    /// Offset of `to_content` origin inside the fixed hub canvas.
     pub to_pm_offset: (f32, f32),
     pub stage_w: u32,
     pub stage_h: u32,
-    pub stage_win_x: i32,
-    pub stage_win_y: i32,
-    pub target_win_x: i32,
-    pub target_win_y: i32,
-    pub target_win_w: u16,
-    pub target_win_h: u16,
     pub started_at: Instant,
     pub next_frame_at: Instant,
+    pub awaiting_vsync_serial: Option<u32>,
+    pub last_present_at: Instant,
     pub duration: Duration,
-    /// Pre-baked blurred frosted white backdrop across the stage (stage_w * stage_h * 4).
     stage_backdrop: Vec<u8>,
-    /// Reusable frame & mask buffers (zero heap allocations during 60fps loop).
     frame_buf: Pixmap,
     mask_buf: Mask,
 }
@@ -188,12 +196,6 @@ impl TransitionAnim {
         to_pm_offset: (f32, f32),
         stage_w: u32,
         stage_h: u32,
-        stage_win_x: i32,
-        stage_win_y: i32,
-        target_win_x: i32,
-        target_win_y: i32,
-        target_win_w: u16,
-        target_win_h: u16,
         duration: Duration,
         wp: &WallpaperCache,
         stage_rel_x: f32,
@@ -222,14 +224,10 @@ impl TransitionAnim {
             to_pm_offset,
             stage_w: sw,
             stage_h: sh,
-            stage_win_x,
-            stage_win_y,
-            target_win_x,
-            target_win_y,
-            target_win_w,
-            target_win_h,
             started_at: now,
             next_frame_at: now,
+            awaiting_vsync_serial: None,
+            last_present_at: now,
             duration,
             stage_backdrop,
             frame_buf: Pixmap::new(sw, sh).unwrap(),
@@ -254,7 +252,7 @@ impl TransitionAnim {
         AnimRect::lerp(self.from_rect, self.to_rect, eased)
     }
 
-    /// Render one zero-allocation 60fps interpolated frame into `self.frame_buf`.
+    /// Render one zero-allocation 60fps interpolated frame into `self.frame_buf` (~2-3ms).
     /// Returns `true` when the transition has reached completion (`t >= 1.0`).
     pub fn render_into_buffer(&mut self, now: Instant) -> bool {
         let raw_t = self.progress(now);
@@ -273,8 +271,8 @@ impl TransitionAnim {
         self.frame_buf.data_mut().fill(0);
         self.mask_buf.data_mut().fill(0);
 
-        // 1. Clean soft shadow under the morphing card
-        draw_soft_shadow(&mut self.frame_buf, cur.x, cur.y, cur.w, cur.h, cur.r);
+        // 1. Clean 2-layer soft shadow under the morphing card
+        draw_anim_shadow(&mut self.frame_buf, cur.x, cur.y, cur.w, cur.h, cur.r);
 
         // 2. Single frosted white blurred shell from pre-baked stage backdrop
         if let Some(path) = rounded_rect_path(cur.x, cur.y, cur.w, cur.h, cur.r) {
@@ -299,6 +297,7 @@ impl TransitionAnim {
                 let u = (raw_t / end).clamp(0.0, 1.0);
                 (1.0 - u) * (1.0 - u)
             };
+            // Pure 1:1 translation on SlideForward/SlideBack keeps text razor-sharp and ~4x faster!
             let (from_alpha, to_alpha, from_dx, to_dx, from_scale, to_scale) = match self.kind {
                 TransitionKind::ExpandFromBall => (
                     fade_out(0.36),
@@ -319,18 +318,18 @@ impl TransitionAnim {
                 TransitionKind::SlideForward => (
                     fade_out(0.48),
                     fade_in(0.10),
-                    -26.0 * eased_slide,
-                    26.0 * (1.0 - eased_slide),
+                    -24.0 * eased_slide,
+                    24.0 * (1.0 - eased_slide),
                     1.0,
-                    0.97 + 0.03 * eased_slide,
+                    1.0,
                 ),
                 TransitionKind::SlideBack => (
                     fade_out(0.48),
                     fade_in(0.10),
-                    26.0 * eased_slide,
-                    -26.0 * (1.0 - eased_slide),
+                    24.0 * eased_slide,
+                    -24.0 * (1.0 - eased_slide),
                     1.0,
-                    0.97 + 0.03 * eased_slide,
+                    1.0,
                 ),
             };
 
@@ -463,32 +462,32 @@ fn composite_transformed(
     let mdata = mask.data();
     let ddata = dst.data_mut();
 
-    let y0 = (clip_rect.y.floor() as i32).max(0);
-    let y1 = ((clip_rect.y + clip_rect.h).ceil() as i32).min(dh);
-    let x0 = (clip_rect.x.floor() as i32).max(0);
-    let x1 = ((clip_rect.x + clip_rect.w).ceil() as i32).min(dw);
+    let clip_y0 = (clip_rect.y.floor() as i32).max(0);
+    let clip_y1 = ((clip_rect.y + clip_rect.h).ceil() as i32).min(dh);
+    let clip_x0 = (clip_rect.x.floor() as i32).max(0);
+    let clip_x1 = ((clip_rect.x + clip_rect.w).ceil() as i32).min(dw);
 
-    // Fast path when scale is ~1.0 (pure integer translation — sharp 1:1 text pixels!)
+    // Fast 1:1 integer translation path (sharp text + SIMD-friendly loop)
     if (scale - 1.0).abs() < 0.002 {
         let ox = (src_stage_off.0 + (dst_pivot.0 - src_pivot.0)).round() as i32;
         let oy = (src_stage_off.1 + (dst_pivot.1 - src_pivot.1)).round() as i32;
-        let cy0 = y0.max(oy);
-        let cy1 = y1.min(oy + sh);
-        let cx0 = x0.max(ox);
-        let cx1 = x1.min(ox + sw);
+        let cy0 = clip_y0.max(oy);
+        let cy1 = clip_y1.min(oy + sh);
+        let cx0 = clip_x0.max(ox);
+        let cx1 = clip_x1.min(ox + sw);
 
         for dy in cy0..cy1 {
             let sy = dy - oy;
             let d_row = (dy * dw) as usize;
             let s_row = (sy * sw) as usize;
             for dx in cx0..cx1 {
-                let ma = mdata[d_row + dx as usize] as u32;
-                if ma == 0 {
-                    continue;
-                }
                 let si = (s_row + (dx - ox) as usize) * 4;
                 let sa_raw = sdata[si + 3] as u32;
                 if sa_raw == 0 {
+                    continue;
+                }
+                let ma = mdata[d_row + dx as usize] as u32;
+                if ma == 0 {
                     continue;
                 }
                 let k = (a_scale * ma + 32512) / 65025;
@@ -510,7 +509,20 @@ fn composite_transformed(
         return;
     }
 
-    // Smooth bilinear-sampled scale around pivot (fixed-point 16.16 stepping for speed)
+    // Tight destination bounding box of the scaled source intersected with clip_rect
+    let dst_left = dst_pivot.0 + (src_stage_off.0 - src_pivot.0) * scale;
+    let dst_top = dst_pivot.1 + (src_stage_off.1 - src_pivot.1) * scale;
+    let dst_right = dst_left + sw as f32 * scale;
+    let dst_bottom = dst_top + sh as f32 * scale;
+
+    let x0 = clip_x0.max(dst_left.floor() as i32);
+    let x1 = clip_x1.min(dst_right.ceil() as i32);
+    let y0 = clip_y0.max(dst_top.floor() as i32);
+    let y1 = clip_y1.min(dst_bottom.ceil() as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
     let inv_s = 1.0 / scale;
     let step_x = (inv_s * 65536.0) as i64;
     let step_y = step_x;
@@ -534,15 +546,13 @@ fn composite_transformed(
             for dx in x0..x1 {
                 let sx0 = (sx_fp >> 16) as i32;
                 if sx0 >= 0 && sx0 <= max_sx {
-                    let ma = mdata[d_row + dx as usize] as u32;
-                    if ma != 0 {
-                        let i00 = (s_row0 + sx0 as usize) * 4;
-                        let i10 = i00 + 4;
-                        let i01 = (s_row1 + sx0 as usize) * 4;
-                        let i11 = i01 + 4;
-
-                        // Quick reject transparent pixels
-                        if (sdata[i00 + 3] | sdata[i10 + 3] | sdata[i01 + 3] | sdata[i11 + 3]) != 0 {
+                    let i00 = (s_row0 + sx0 as usize) * 4;
+                    let i10 = i00 + 4;
+                    let i01 = (s_row1 + sx0 as usize) * 4;
+                    let i11 = i01 + 4;
+                    if (sdata[i00 + 3] | sdata[i10 + 3] | sdata[i01 + 3] | sdata[i11 + 3]) != 0 {
+                        let ma = mdata[d_row + dx as usize] as u32;
+                        if ma != 0 {
                             let fx = ((sx_fp >> 8) & 0xFF) as u32;
                             let ifx = 256 - fx;
                             let w00 = (ifx * ify) >> 8;
@@ -580,13 +590,17 @@ fn composite_transformed(
                                     let sa = (sa_raw * k + 127) / 255;
                                     let inv = 255 - sa;
                                     let di = (d_row + dx as usize) * 4;
-                                    ddata[di] = (sr + (ddata[di] as u32 * inv + 127) / 255).min(255) as u8;
+                                    ddata[di] =
+                                        (sr + (ddata[di] as u32 * inv + 127) / 255).min(255) as u8;
                                     ddata[di + 1] =
-                                        (sg + (ddata[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                                        (sg + (ddata[di + 1] as u32 * inv + 127) / 255).min(255)
+                                            as u8;
                                     ddata[di + 2] =
-                                        (sb + (ddata[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                                        (sb + (ddata[di + 2] as u32 * inv + 127) / 255).min(255)
+                                            as u8;
                                     ddata[di + 3] =
-                                        (sa + (ddata[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                                        (sa + (ddata[di + 3] as u32 * inv + 127) / 255).min(255)
+                                            as u8;
                                 }
                             }
                         }
@@ -622,7 +636,6 @@ mod tests {
         let next = advance_frame_deadline(t0, t0 + Duration::from_millis(4));
         assert_eq!(next.duration_since(t0), FRAME_INTERVAL);
 
-        // If a frame ran late, it schedules immediately rather than bunching up
         let late = advance_frame_deadline(t0, t0 + Duration::from_millis(40));
         assert!(late > t0 + Duration::from_millis(40));
         assert!(late <= t0 + Duration::from_millis(45));
@@ -648,9 +661,7 @@ mod tests {
             win_rel_y: 0.0,
         };
         let (content_pm, _) = render_without_shell(|| render_menu(&fonts, &wp, &input));
-        // Slab background margin (x=25, y=25) must be transparent so animation never double-blends shell
         assert_eq!(content_pm.pixel(25, 25).unwrap().alpha(), 0);
-        // Foreground tile pixels must still be drawn
         let lit = content_pm.data().chunks_exact(4).filter(|p| p[3] > 100).count();
         assert!(lit > 500, "expected foreground UI pixels, got {lit}");
     }
@@ -662,19 +673,13 @@ mod tests {
             TransitionKind::ExpandFromBall,
             Pixmap::new(92, 92).unwrap(),
             Pixmap::new(320, 332).unwrap(),
-            Pixmap::new(320, 332).unwrap(),
-            AnimRect { x: 242.0, y: 14.0, w: 64.0, h: 64.0, r: 32.0 },
-            AnimRect { x: 20.0, y: 20.0, w: 280.0, h: 292.0, r: 28.0 },
-            (228.0, 0.0),
-            (0.0, 0.0),
-            320,
-            332,
-            100,
-            40,
-            100,
-            40,
-            320,
-            332,
+            Pixmap::new(404, 538).unwrap(),
+            AnimRect { x: 320.0, y: 20.0, w: 64.0, h: 64.0, r: 32.0 },
+            AnimRect { x: 104.0, y: 20.0, w: 280.0, h: 292.0, r: 28.0 },
+            (306.0, 6.0),
+            (84.0, 0.0),
+            404,
+            538,
             Duration::from_millis(260),
             &wp,
             100.0,
@@ -683,8 +688,8 @@ mod tests {
         let t0 = anim.started_at;
         let done_mid = anim.render_into_buffer(t0 + Duration::from_millis(120));
         assert!(!done_mid);
-        assert_eq!((anim.current_frame().width(), anim.current_frame().height()), (320, 332));
-        assert!(anim.current_frame().pixel(160, 160).unwrap().alpha() > 200);
+        assert_eq!((anim.current_frame().width(), anim.current_frame().height()), (404, 538));
+        assert!(anim.current_frame().pixel(250, 160).unwrap().alpha() > 200);
 
         let done_end = anim.render_into_buffer(t0 + Duration::from_millis(300));
         assert!(done_end);
