@@ -1,4 +1,6 @@
-use crate::render::glass::{draw_arc, draw_line, fill_circle, stroke_circle, stroke_rounded_rect};
+use crate::render::glass::{
+    draw_arc, draw_line, fill_circle, fill_rounded_rect, stroke_circle, stroke_rounded_rect,
+};
 use std::f32::consts::PI;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -149,9 +151,9 @@ pub fn draw_tile_system(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
 
 pub fn draw_play_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
     let mut pb = PathBuilder::new();
-    pb.move_to(cx - 4.0, cy - 5.6);
-    pb.line_to(cx + 5.6, cy);
-    pb.line_to(cx - 4.0, cy + 5.6);
+    pb.move_to(cx - 4.2, cy - 6.0);
+    pb.line_to(cx + 6.2, cy);
+    pb.line_to(cx - 4.2, cy + 6.0);
     pb.close();
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
@@ -162,16 +164,17 @@ pub fn draw_play_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
 }
 
 pub fn draw_pause_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
-    draw_line(pm, cx - 3.0, cy - 5.0, cx - 3.0, cy + 5.0, 2.8, color);
-    draw_line(pm, cx + 3.0, cy - 5.0, cx + 3.0, cy + 5.0, 2.8, color);
+    fill_rounded_rect(pm, cx - 5.2, cy - 6.0, 3.4, 12.0, 1.2, color);
+    fill_rounded_rect(pm, cx + 1.8, cy - 6.0, 3.4, 12.0, 1.2, color);
 }
 
 pub fn draw_prev_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
-    draw_line(pm, cx - 4.8, cy - 4.5, cx - 4.8, cy + 4.5, 1.9, color);
+    // Crisp filled rounded bar + optically balanced left-pointing triangle
+    fill_rounded_rect(pm, cx - 6.2, cy - 5.8, 2.5, 11.6, 1.1, color);
     let mut pb = PathBuilder::new();
-    pb.move_to(cx + 4.8, cy - 4.8);
+    pb.move_to(cx + 6.0, cy - 5.8);
     pb.line_to(cx - 2.6, cy);
-    pb.line_to(cx + 4.8, cy + 4.8);
+    pb.line_to(cx + 6.0, cy + 5.8);
     pb.close();
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
@@ -182,11 +185,11 @@ pub fn draw_prev_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
 }
 
 pub fn draw_next_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
-    draw_line(pm, cx + 4.8, cy - 4.5, cx + 4.8, cy + 4.5, 1.9, color);
+    // Optically balanced right-pointing triangle + crisp filled rounded bar
     let mut pb = PathBuilder::new();
-    pb.move_to(cx - 4.8, cy - 4.8);
+    pb.move_to(cx - 6.0, cy - 5.8);
     pb.line_to(cx + 2.6, cy);
-    pb.line_to(cx - 4.8, cy + 4.8);
+    pb.line_to(cx - 6.0, cy + 5.8);
     pb.close();
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
@@ -194,4 +197,5 @@ pub fn draw_next_icon(pm: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4]) {
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
+    fill_rounded_rect(pm, cx + 3.7, cy - 5.8, 2.5, 11.6, 1.1, color);
 }

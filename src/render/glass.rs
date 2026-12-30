@@ -1,5 +1,6 @@
 use crate::wallpaper::WallpaperCache;
 use fontdue::{Font, FontSettings};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Mutex;
@@ -7,6 +8,25 @@ use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
     PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform,
 };
+
+thread_local! {
+    static DRAW_SHELL: Cell<bool> = const { Cell::new(true) };
+}
+
+pub fn is_shell_enabled() -> bool {
+    DRAW_SHELL.with(|c| c.get())
+}
+
+/// Runs a widget/menu renderer with slab background, shadow, and outer rim suppressed
+/// so animation transitions can composite pure foreground UI over a single morphing shell.
+pub fn render_without_shell<T>(f: impl FnOnce() -> T) -> T {
+    DRAW_SHELL.with(|c| {
+        let prev = c.replace(false);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct Hitbox {
@@ -621,6 +641,9 @@ pub fn draw_glass_slab(
     win_rel_y: f32,
     _pointer: Option<(f32, f32)>,
 ) -> Option<Mask> {
+    if !is_shell_enabled() {
+        return None;
+    }
     draw_soft_shadow(pixmap, x, y, w, h, r);
 
     let path = rounded_rect_path(x, y, w, h, r)?;
@@ -674,6 +697,9 @@ pub fn draw_glass_slab(
 
 /// Finish a clean frosted white slab with a crisp subtle hairline border.
 pub fn draw_glass_slab_rim(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    if !is_shell_enabled() {
+        return;
+    }
     stroke_rounded_rect(
         pixmap,
         x + 1.0,
@@ -698,15 +724,21 @@ pub fn draw_glass_slab_rim(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, 
 
 /// Convert tiny-skia premultiplied RGBA pixmap bytes into X11 32-bit BGRA (little-endian ARGB).
 pub fn pixmap_to_x11_bgra(pixmap: &Pixmap) -> Vec<u8> {
+    let mut out = vec![0u8; pixmap.data().len()];
+    pixmap_to_x11_bgra_into(pixmap, &mut out);
+    out
+}
+
+/// Zero-allocation RGBA → X11 BGRA conversion into a reusable buffer.
+pub fn pixmap_to_x11_bgra_into(pixmap: &Pixmap, out: &mut Vec<u8>) {
     let src = pixmap.data();
-    let mut out = vec![0u8; src.len()];
+    out.resize(src.len(), 0);
     for (s, d) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
         d[3] = s[3];
     }
-    out
 }
 
 #[cfg(test)]

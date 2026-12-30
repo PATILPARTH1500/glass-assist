@@ -90,6 +90,8 @@ fn main() {
         artist: "The Weeknd".into(),
         album: "After Hours".into(),
         playing: true,
+        can_go_next: true,
+        can_go_prev: true,
         position_secs: 92,
         duration_secs: 200,
         art_url: String::new(),

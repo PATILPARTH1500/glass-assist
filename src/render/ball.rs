@@ -1,5 +1,5 @@
 use crate::render::glass::{
-    blend_pixel_premul, circle_path, draw_arc, fill_circle, stroke_circle, Hitbox,
+    blend_pixel_premul, circle_path, draw_arc, fill_circle, is_shell_enabled, stroke_circle, Hitbox,
 };
 use crate::wallpaper::WallpaperCache;
 use crate::x11_window::{BALL_D, BALL_GUTTER, BALL_WIN_H, BALL_WIN_W};
@@ -32,45 +32,49 @@ pub fn render_ball(wp: &WallpaperCache, input: &BallRenderInput) -> (Pixmap, Vec
         base_r
     };
 
-    // 1. Soft neutral drop shadow
-    for (spread, dy, alpha) in [
-        (8.5, 4.0, 12u8),
-        (5.5, 2.5, 18u8),
-        (3.0, 1.5, 24u8),
-        (1.0, 1.0, 30u8),
-    ] {
-        fill_circle(&mut pm, cx, cy + dy, r + spread, [15, 23, 42, alpha]);
-    }
+    let draw_shell = is_shell_enabled();
 
-    // 2. Smooth live blurred wallpaper inside sphere (no liquid lens distortion)
-    if let Some(sphere) = circle_path(cx, cy, r) {
-        if let Some(mut mask) = Mask::new(pm.width(), pm.height()) {
-            mask.fill_path(&sphere, FillRule::Winding, true, Transform::identity());
-            let pw = pm.width() as usize;
-            let ph = pm.height() as usize;
-            let mdata = mask.data();
-            let dst = pm.data_mut();
-            let opacity = if input.hover || input.pressed { 1.0 } else { 0.94 };
+    if draw_shell {
+        // 1. Soft neutral drop shadow
+        for (spread, dy, alpha) in [
+            (8.5, 4.0, 12u8),
+            (5.5, 2.5, 18u8),
+            (3.0, 1.5, 24u8),
+            (1.0, 1.0, 30u8),
+        ] {
+            fill_circle(&mut pm, cx, cy + dy, r + spread, [15, 23, 42, alpha]);
+        }
 
-            for py in 0..ph {
-                for px in 0..pw {
-                    let ma = mdata[py * pw + px];
-                    if ma == 0 {
-                        continue;
+        // 2. Smooth live blurred wallpaper inside sphere (no liquid lens distortion)
+        if let Some(sphere) = circle_path(cx, cy, r) {
+            if let Some(mut mask) = Mask::new(pm.width(), pm.height()) {
+                mask.fill_path(&sphere, FillRule::Winding, true, Transform::identity());
+                let pw = pm.width() as usize;
+                let ph = pm.height() as usize;
+                let mdata = mask.data();
+                let dst = pm.data_mut();
+                let opacity = if input.hover || input.pressed { 1.0 } else { 0.94 };
+
+                for py in 0..ph {
+                    for px in 0..pw {
+                        let ma = mdata[py * pw + px];
+                        if ma == 0 {
+                            continue;
+                        }
+                        let rgb = wp
+                            .sample_core(input.win_rel_x + px as f32, input.win_rel_y + py as f32)
+                            .unwrap_or([236, 240, 246]);
+                        let idx = (py * pw + px) * 4;
+                        let a = ((ma as f32) * opacity).round() as u8;
+                        blend_pixel_premul(dst, idx, rgb[0], rgb[1], rgb[2], a);
                     }
-                    let rgb = wp
-                        .sample_core(input.win_rel_x + px as f32, input.win_rel_y + py as f32)
-                        .unwrap_or([236, 240, 246]);
-                    let idx = (py * pw + px) * 4;
-                    let a = ((ma as f32) * opacity).round() as u8;
-                    blend_pixel_premul(dst, idx, rgb[0], rgb[1], rgb[2], a);
                 }
             }
         }
-    }
 
-    // 3. Clean frosted white matte fill
-    fill_circle(&mut pm, cx, cy, r, [255, 255, 255, if input.hover { 226 } else { 206 }]);
+        // 3. Clean frosted white matte fill
+        fill_circle(&mut pm, cx, cy, r, [255, 255, 255, if input.hover { 226 } else { 206 }]);
+    }
 
     // 4. Clean iPhone AssistiveTouch concentric rings + crisp white center button
     fill_circle(&mut pm, cx, cy, r * 0.65, [15, 23, 42, 16]);
@@ -97,9 +101,11 @@ pub fn render_ball(wp: &WallpaperCache, input: &BallRenderInput) -> (Pixmap, Vec
         draw_arc(&mut pm, cx, cy, ring_r, -PI * 0.5, 2.0 * PI, 2.0, [2, 132, 199, 225]);
     }
 
-    // Crisp subtle white inner + slate outer hairline border
-    stroke_circle(&mut pm, cx, cy, r - 1.1, 1.0, [255, 255, 255, 235]);
-    stroke_circle(&mut pm, cx, cy, r - 0.3, 1.0, [15, 23, 42, if input.hover { 56 } else { 38 }]);
+    if draw_shell {
+        // Crisp subtle white inner + slate outer hairline border
+        stroke_circle(&mut pm, cx, cy, r - 1.1, 1.0, [255, 255, 255, 235]);
+        stroke_circle(&mut pm, cx, cy, r - 0.3, 1.0, [15, 23, 42, if input.hover { 56 } else { 38 }]);
+    }
 
     // Subtle coral unread dot (top-right edge) for iPhone 11 notifications
     if input.unread_iphone > 0 {

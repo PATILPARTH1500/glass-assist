@@ -1,13 +1,13 @@
 use image::imageops::FilterType;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus::{Connection, ProxyBuilder};
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaSnapshot {
     pub player_bus: Option<String>,
     pub player_name: String,
@@ -15,10 +15,31 @@ pub struct MediaSnapshot {
     pub artist: String,
     pub album: String,
     pub playing: bool,
+    pub can_go_next: bool,
+    pub can_go_prev: bool,
     pub position_secs: u64,
     pub duration_secs: u64,
     pub art_url: String,
     pub art_rgba_96: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl Default for MediaSnapshot {
+    fn default() -> Self {
+        Self {
+            player_bus: None,
+            player_name: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            playing: false,
+            can_go_next: true,
+            can_go_prev: true,
+            position_secs: 0,
+            duration_secs: 0,
+            art_url: String::new(),
+            art_rgba_96: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +59,26 @@ pub fn pick_preferred_player(names: &[String]) -> Option<String> {
         return Some((*sp).clone());
     }
     mpris.first().map(|s| (*s).clone())
+}
+
+/// Prefer Spotify first; otherwise prefer an actively playing player over a paused/stopped one.
+pub fn pick_best_player_with_status(candidates: &[(String, bool)]) -> Option<String> {
+    if let Some((sp, _)) = candidates
+        .iter()
+        .find(|(n, playing)| n.to_lowercase().contains("spotify") && *playing)
+    {
+        return Some(sp.clone());
+    }
+    if let Some((sp, _)) = candidates
+        .iter()
+        .find(|(n, _)| n.to_lowercase().contains("spotify"))
+    {
+        return Some(sp.clone());
+    }
+    if let Some((playing_bus, _)) = candidates.iter().find(|(_, playing)| *playing) {
+        return Some(playing_bus.clone());
+    }
+    candidates.first().map(|(n, _)| n.clone())
 }
 
 pub fn clear_if_vanished(state: &mut MediaSnapshot, active_names: &[String]) {
@@ -74,20 +115,62 @@ pub async fn run_mpris_loop(
 
     let mut current = MediaSnapshot::default();
     let mut cached_art: Option<(String, (u32, u32, Vec<u8>))> = None;
+    let mut art_inflight_url: Option<String> = None;
+    let (art_tx, mut art_rx) = mpsc::unbounded_channel::<(String, Option<(u32, u32, Vec<u8>)>)>();
+
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refresh_deadlines: VecDeque<Instant> = VecDeque::new();
 
     loop {
+        let next_refresh = refresh_deadlines.front().copied();
+        let refresh_sleep = async {
+            match next_refresh {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(wait).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             _ = ticker.tick() => {
-                if let Some(next) = poll_mpris(&conn, &mut cached_art).await {
-                    if next != current {
-                        current = next.clone();
-                        on_update(next);
+                refresh_state(
+                    &conn,
+                    &mut current,
+                    &cached_art,
+                    &mut art_inflight_url,
+                    &art_tx,
+                    &on_update,
+                ).await;
+            }
+            _ = refresh_sleep => {
+                refresh_deadlines.pop_front();
+                let prev_key = (current.title.clone(), current.playing, current.position_secs);
+                refresh_state(
+                    &conn,
+                    &mut current,
+                    &cached_art,
+                    &mut art_inflight_url,
+                    &art_tx,
+                    &on_update,
+                ).await;
+                let next_key = (current.title.clone(), current.playing, current.position_secs);
+                if next_key.0 != prev_key.0 || next_key.1 != prev_key.1 {
+                    refresh_deadlines.clear();
+                }
+            }
+            Some((url, data)) = art_rx.recv() => {
+                if art_inflight_url.as_deref() == Some(url.as_str()) {
+                    art_inflight_url = None;
+                }
+                if let Some(rgba) = data {
+                    cached_art = Some((url.clone(), rgba.clone()));
+                    if current.art_url == url {
+                        current.art_rgba_96 = Some(rgba);
+                        on_update(current.clone());
                     }
-                } else if current.player_bus.is_some() {
-                    current = MediaSnapshot::default();
-                    on_update(current.clone());
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
@@ -114,18 +197,17 @@ pub async fn run_mpris_loop(
                                 .build()
                                 .await
                             {
-                                let _: Result<(), _> = proxy.call(method, &()).await;
-                            }
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                            if let Some(next) = poll_mpris(&conn, &mut cached_art).await {
-                                if next != current {
-                                    current = next.clone();
-                                    on_update(next);
+                                if let Err(e) = proxy.call::<_, _, ()>(method, &()).await {
+                                    eprintln!("[glass-assist][mpris] {method} on {bus} failed: {e}");
                                 }
-                            } else if current.player_bus.is_some() {
-                                current = MediaSnapshot::default();
-                                on_update(current.clone());
                             }
+                            // Non-blocking multi-stage refresh so rapid Next/Prev taps execute instantly
+                            // and catch both fast local players (~120ms) and Spotify Web/Desktop (~450ms)
+                            let now = Instant::now();
+                            refresh_deadlines.clear();
+                            refresh_deadlines.push_back(now + Duration::from_millis(120));
+                            refresh_deadlines.push_back(now + Duration::from_millis(450));
+                            refresh_deadlines.push_back(now + Duration::from_millis(900));
                         }
                     }
                 }
@@ -134,9 +216,51 @@ pub async fn run_mpris_loop(
     }
 }
 
-async fn poll_mpris(
+async fn refresh_state(
     conn: &Connection,
-    cached_art: &mut Option<(String, (u32, u32, Vec<u8>))>,
+    current: &mut MediaSnapshot,
+    cached_art: &Option<(String, (u32, u32, Vec<u8>))>,
+    art_inflight_url: &mut Option<String>,
+    art_tx: &mpsc::UnboundedSender<(String, Option<(u32, u32, Vec<u8>)>)>,
+    on_update: &(impl Fn(MediaSnapshot) + Send + Sync + 'static),
+) {
+    if let Some(mut next) = poll_mpris_fast(conn, cached_art).await {
+        // Trigger non-blocking background art load if needed
+        if !next.art_url.is_empty()
+            && next.art_rgba_96.is_none()
+            && art_inflight_url.as_deref() != Some(next.art_url.as_str())
+        {
+            let url = next.art_url.clone();
+            *art_inflight_url = Some(url.clone());
+            let tx = art_tx.clone();
+            tokio::spawn(async move {
+                let fetched = tokio::task::spawn_blocking({
+                    let u = url.clone();
+                    move || load_art_96(&u)
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = tx.send((url, fetched));
+            });
+            // Keep previous art only if URL stayed identical (already handled by cached_art)
+            if current.art_url == next.art_url {
+                next.art_rgba_96 = current.art_rgba_96.clone();
+            }
+        }
+        if next != *current {
+            *current = next.clone();
+            on_update(next);
+        }
+    } else if current.player_bus.is_some() {
+        *current = MediaSnapshot::default();
+        on_update(current.clone());
+    }
+}
+
+async fn poll_mpris_fast(
+    conn: &Connection,
+    cached_art: &Option<(String, (u32, u32, Vec<u8>))>,
 ) -> Option<MediaSnapshot> {
     let dbus = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
         .destination("org.freedesktop.DBus")
@@ -150,7 +274,38 @@ async fn poll_mpris(
         .await
         .ok()?;
     let names: Vec<String> = dbus.call("ListNames", &()).await.ok()?;
-    let bus = pick_preferred_player(&names)?;
+    let mpris_names: Vec<String> = names
+        .into_iter()
+        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        .collect();
+    if mpris_names.is_empty() {
+        return None;
+    }
+
+    let bus = if mpris_names.len() == 1 {
+        mpris_names[0].clone()
+    } else {
+        let mut candidates = Vec::with_capacity(mpris_names.len());
+        for name in &mpris_names {
+            let playing = if let Ok(p) = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
+                .destination(name.as_str())
+                .and_then(|b| b.path("/org/mpris/MediaPlayer2"))
+                .and_then(|b| b.interface("org.mpris.MediaPlayer2.Player"))
+            {
+                if let Ok(pr) = p.cache_properties(CacheProperties::No).build().await {
+                    pr.get_property::<String>("PlaybackStatus")
+                        .await
+                        .is_ok_and(|s| s == "Playing")
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            candidates.push((name.clone(), playing));
+        }
+        pick_best_player_with_status(&candidates)?
+    };
 
     let player_proxy = ProxyBuilder::<zbus::Proxy<'_>>::new(conn)
         .destination(bus.as_str())
@@ -168,6 +323,8 @@ async fn poll_mpris(
     let status: String = player_proxy.get_property("PlaybackStatus").await.ok()?;
     let playing = status == "Playing";
 
+    let can_go_next: bool = player_proxy.get_property("CanGoNext").await.unwrap_or(true);
+    let can_go_prev: bool = player_proxy.get_property("CanGoPrevious").await.unwrap_or(true);
     let pos_us: i64 = player_proxy.get_property("Position").await.unwrap_or(0);
     let meta: HashMap<String, OwnedValue> = player_proxy.get_property("Metadata").await.ok()?;
 
@@ -201,22 +358,12 @@ async fn poll_mpris(
             .to_string()
     });
 
-    let art_rgba_96 = if art_url.is_empty() {
-        None
-    } else if cached_art.as_ref().is_some_and(|(u, _)| u == &art_url) {
+    let art_rgba_96 = if !art_url.is_empty()
+        && cached_art.as_ref().is_some_and(|(u, _)| u == &art_url)
+    {
         cached_art.as_ref().map(|(_, d)| d.clone())
     } else {
-        let fetched = tokio::task::spawn_blocking({
-            let url = art_url.clone();
-            move || load_art_96(&url)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(ref data) = fetched {
-            *cached_art = Some((art_url.clone(), data.clone()));
-        }
-        fetched
+        None
     };
 
     Some(MediaSnapshot {
@@ -226,6 +373,8 @@ async fn poll_mpris(
         artist,
         album,
         playing,
+        can_go_next,
+        can_go_prev,
         position_secs: (pos_us.max(0) as u64) / 1_000_000,
         duration_secs: dur_us / 1_000_000,
         art_url,
@@ -309,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn test_best_player_prefers_actively_playing_when_no_spotify() {
+        let candidates = vec![
+            ("org.mpris.MediaPlayer2.vlc".to_string(), false),
+            ("org.mpris.MediaPlayer2.chromium.instance1".to_string(), true),
+        ];
+        assert_eq!(
+            pick_best_player_with_status(&candidates).as_deref(),
+            Some("org.mpris.MediaPlayer2.chromium.instance1")
+        );
+    }
+
+    #[test]
     fn test_mpris_reset_on_player_disconnect() {
         let mut snap = MediaSnapshot {
             player_bus: Some("org.mpris.MediaPlayer2.spotify".into()),
@@ -321,5 +482,6 @@ mod tests {
         assert!(snap.player_bus.is_none());
         assert!(!snap.playing);
         assert!(snap.title.is_empty());
+        assert!(snap.can_go_next && snap.can_go_prev);
     }
 }

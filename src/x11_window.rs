@@ -1,4 +1,4 @@
-use crate::render::glass::pixmap_to_x11_bgra;
+use crate::render::glass::pixmap_to_x11_bgra_into;
 use crate::state::PinMode;
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -7,8 +7,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux,
-    ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, NotifyMode, PropMode,
-    VisualClass, Visualid, Window, WindowClass,
+    ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity, ImageFormat, NotifyMode,
+    PropMode, VisualClass, Visualid, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -169,6 +169,7 @@ pub struct X11Manager {
     visual: Visualid,
     colormap: u32,
     atoms: Atoms,
+    bgra_scratch: Vec<u8>,
     pub monitors: Vec<MonitorRect>,
     pub primary_monitor: MonitorRect,
     pub windows: HashMap<Window, ManagedWindow>,
@@ -205,6 +206,7 @@ impl X11Manager {
             visual,
             colormap,
             atoms,
+            bgra_scratch: Vec::with_capacity(404 * 538 * 4),
             monitors,
             primary_monitor,
             windows: HashMap::new(),
@@ -239,6 +241,7 @@ impl X11Manager {
         let aux = CreateWindowAux::new()
             .background_pixel(0)
             .border_pixel(0)
+            .bit_gravity(Gravity::NORTH_WEST)
             .colormap(self.colormap)
             .event_mask(
                 EventMask::EXPOSURE
@@ -396,31 +399,28 @@ impl X11Manager {
         let _ = self.conn.flush();
     }
 
-    pub fn move_resize(&mut self, win: Window, x: i32, y: i32, w: u16, h: u16, shrink_first: bool) {
+    /// Atomically move and resize a window in a single X11 ConfigureWindow request
+    /// (prevents intermediate 1-frame teleports/flashes under GNOME/Mutter XWayland).
+    pub fn configure_geometry(&mut self, win: Window, x: i32, y: i32, w: u16, h: u16) {
         if let Some(mw) = self.windows.get_mut(&win) {
             mw.x = x;
             mw.y = y;
             mw.w = w;
             mw.h = h;
         }
-        if shrink_first {
-            let _ = self
-                .conn
-                .configure_window(win, &ConfigureWindowAux::new().width(w as u32).height(h as u32));
-            let _ = self.conn.flush();
-            let _ = self
-                .conn
-                .configure_window(win, &ConfigureWindowAux::new().x(x).y(y));
-        } else {
-            let _ = self
-                .conn
-                .configure_window(win, &ConfigureWindowAux::new().x(x).y(y));
-            let _ = self.conn.flush();
-            let _ = self
-                .conn
-                .configure_window(win, &ConfigureWindowAux::new().width(w as u32).height(h as u32));
-        }
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(w as u32)
+                .height(h as u32),
+        );
         let _ = self.conn.flush();
+    }
+
+    pub fn move_resize(&mut self, win: Window, x: i32, y: i32, w: u16, h: u16, _shrink_first: bool) {
+        self.configure_geometry(win, x, y, w, h);
     }
 
     pub fn move_window(&mut self, win: Window, x: i32, y: i32) {
@@ -460,15 +460,15 @@ impl X11Manager {
         let _ = self.conn.flush();
     }
 
-    pub fn blit_pixmap(&self, win: Window, pixmap: &Pixmap) {
-        let Some(mw) = self.windows.get(&win) else {
+    pub fn blit_pixmap(&mut self, win: Window, pixmap: &Pixmap) {
+        let Some(gc) = self.windows.get(&win).map(|mw| mw.gc) else {
             return;
         };
         let w = pixmap.width() as u16;
         let h = pixmap.height() as u16;
-        let bgra = pixmap_to_x11_bgra(pixmap);
+        pixmap_to_x11_bgra_into(pixmap, &mut self.bgra_scratch);
         // Send in horizontal strips so we never exceed X11 maximum request length
-        let max_bytes = 128 * 1024;
+        let max_bytes = 256 * 1024;
         let row_bytes = w as usize * 4;
         let strip_h = (max_bytes / row_bytes.max(1)).max(1) as u16;
         let mut y = 0u16;
@@ -479,14 +479,14 @@ impl X11Manager {
             let _ = self.conn.put_image(
                 ImageFormat::Z_PIXMAP,
                 win,
-                mw.gc,
+                gc,
                 w,
                 chunk_h,
                 0,
                 y as i16,
                 0,
                 self.depth,
-                &bgra[start..end],
+                &self.bgra_scratch[start..end],
             );
             y += chunk_h;
         }
@@ -503,7 +503,7 @@ impl X11Manager {
         Some((x, y))
     }
 
-    pub fn drain_events(&mut self) -> Vec<UiEvent> {
+    pub fn drain_events(&mut self, skip_pos_query: bool) -> Vec<UiEvent> {
         let mut out = Vec::new();
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
             match ev {
@@ -511,7 +511,15 @@ impl X11Manager {
                     out.push(UiEvent::Expose { win: e.window });
                 }
                 Event::ConfigureNotify(e) => {
-                    let (rx, ry) = self.query_window_pos(e.window).unwrap_or((e.x as i32, e.y as i32));
+                    let (rx, ry) = if skip_pos_query {
+                        self.windows
+                            .get(&e.window)
+                            .map(|mw| (mw.x, mw.y))
+                            .unwrap_or((e.x as i32, e.y as i32))
+                    } else {
+                        self.query_window_pos(e.window)
+                            .unwrap_or((e.x as i32, e.y as i32))
+                    };
                     if let Some(mw) = self.windows.get_mut(&e.window) {
                         mw.x = rx;
                         mw.y = ry;

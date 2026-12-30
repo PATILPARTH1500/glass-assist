@@ -2,7 +2,9 @@ use crate::render::glass::{
     blend_pixel_premul, draw_glass_slab, draw_glass_slab_rim, fill_circle, fill_rounded_rect,
     rounded_rect_path, stroke_circle, stroke_rounded_rect, FontEngine, Hitbox,
 };
-use crate::render::icons::{draw_next_icon, draw_pause_icon, draw_play_icon, draw_prev_icon, draw_tile_spotify};
+use crate::render::icons::{
+    draw_next_icon, draw_pause_icon, draw_play_icon, draw_prev_icon, draw_tile_spotify,
+};
 use crate::render::widgets::{draw_widget_header, widget_window_size};
 use crate::services::mpris::MediaSnapshot;
 use crate::state::WidgetKind;
@@ -133,34 +135,63 @@ pub fn render_spotify(
         }
 
         let mid_x = sx + sw * 0.5;
-        let ctrl_y = py + 52.0;
+        let ctrl_y = py + 54.0;
         let controls = [
-            ("media_prev", mid_x - 62.0, 19.0),
-            ("media_play", mid_x, 24.0),
-            ("media_next", mid_x + 62.0, 19.0),
+            ("media_prev", mid_x - 58.0, 20.0, media.can_go_prev),
+            ("media_play", mid_x, 25.0, true),
+            ("media_next", mid_x + 58.0, 20.0, media.can_go_next),
         ];
-        for (id, bx, br) in controls {
-            let hover = hover_id == Some(id);
-            let pressed = pressed_id == Some(id);
+        for (id, bx, br, enabled) in controls {
+            let hover = enabled && hover_id == Some(id);
+            let pressed = enabled && pressed_id == Some(id);
             let rr = if pressed { br * 0.92 } else { br };
             let is_main = id == "media_play";
-            fill_circle(
-                &mut pm, bx, ctrl_y, rr,
-                if is_main {
-                    [15, 23, 42, if hover { 245 } else { 225 }]
+            let bg = if is_main {
+                if pressed {
+                    [15, 23, 42, 255]
+                } else if hover {
+                    [30, 41, 59, 250]
                 } else {
-                    [255, 255, 255, if hover { 242 } else { 190 }]
-                },
-            );
-            stroke_circle(&mut pm, bx, ctrl_y, rr, 1.0, [15, 23, 42, if is_main { 40 } else { 28 }]);
-            let col = if is_main { [255, 255, 255, 252] } else { [15, 23, 42, 235] };
+                    [15, 23, 42, 235]
+                }
+            } else if !enabled {
+                [15, 23, 42, 8]
+            } else if pressed {
+                [15, 23, 42, 46]
+            } else if hover {
+                [15, 23, 42, 30]
+            } else {
+                [15, 23, 42, 16]
+            };
+            let border = if is_main {
+                [15, 23, 42, 48]
+            } else if !enabled {
+                [15, 23, 42, 18]
+            } else if hover || pressed {
+                [15, 23, 42, 68]
+            } else {
+                [15, 23, 42, 38]
+            };
+            fill_circle(&mut pm, bx, ctrl_y, rr, bg);
+            stroke_circle(&mut pm, bx, ctrl_y, rr, 1.0, border);
+
+            let col = if is_main {
+                [255, 255, 255, 255]
+            } else if !enabled {
+                [15, 23, 42, 80]
+            } else {
+                [15, 23, 42, 244]
+            };
             match id {
                 "media_prev" => draw_prev_icon(&mut pm, bx, ctrl_y, col),
                 "media_next" => draw_next_icon(&mut pm, bx, ctrl_y, col),
                 _ if media.playing => draw_pause_icon(&mut pm, bx, ctrl_y, col),
                 _ => draw_play_icon(&mut pm, bx + 1.0, ctrl_y, col),
             }
-            hitboxes.push(Hitbox::new(id, bx - br, ctrl_y - br, br * 2.0, br * 2.0));
+            if enabled {
+                let hit_r = br + 2.0;
+                hitboxes.push(Hitbox::new(id, bx - hit_r, ctrl_y - hit_r, hit_r * 2.0, hit_r * 2.0));
+            }
         }
     }
 
@@ -209,5 +240,65 @@ fn blit_rounded_rgba(
                 blend_pixel_premul(dst, (py * pw + px) * 4, src[si], src[si + 1], src[si + 2], a);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spotify_prev_next_buttons_hitboxes_and_capabilities() {
+        let fonts = FontEngine::new();
+        let wp = WallpaperCache::empty(1920, 1080);
+        let media = MediaSnapshot {
+            player_bus: Some("org.mpris.MediaPlayer2.spotify".into()),
+            player_name: "Spotify".into(),
+            title: "Starboy".into(),
+            artist: "The Weeknd".into(),
+            playing: true,
+            position_secs: 45,
+            duration_secs: 210,
+            can_go_next: true,
+            can_go_prev: true,
+            ..Default::default()
+        };
+        let (pm, hits) = render_spotify(&fonts, &wp, &media, false, None, None, None, 0.0, 0.0);
+        let prev = hits.iter().find(|h| h.id == "media_prev").expect("prev hitbox");
+        let next = hits.iter().find(|h| h.id == "media_next").expect("next hitbox");
+        let play = hits.iter().find(|h| h.id == "media_play").expect("play hitbox");
+        assert!(prev.w >= 42.0 && prev.h >= 42.0);
+        assert!(next.w >= 42.0 && next.h >= 42.0);
+        assert!(prev.x + prev.w < play.x, "prev and play hitboxes must not overlap");
+        assert!(play.x + play.w < next.x, "play and next hitboxes must not overlap");
+
+        // Verify crisp dark icon pixels inside both prev and next buttons
+        let dark_in = |hb: &Hitbox| -> usize {
+            let mut count = 0;
+            for y in (hb.y as u32)..((hb.y + hb.h) as u32) {
+                for x in (hb.x as u32)..((hb.x + hb.w) as u32) {
+                    if let Some(px) = pm.pixel(x, y) {
+                        if px.red() < 80 && px.green() < 80 && px.blue() < 80 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            count
+        };
+        assert!(dark_in(prev) > 35, "prev icon must have clear dark pixels");
+        assert!(dark_in(next) > 35, "next icon must have clear dark pixels");
+
+        // Disabled capabilities hide hitboxes cleanly
+        let disabled_media = MediaSnapshot {
+            can_go_next: false,
+            can_go_prev: false,
+            ..media
+        };
+        let (_, dhits) =
+            render_spotify(&fonts, &wp, &disabled_media, false, None, None, None, 0.0, 0.0);
+        assert!(!dhits.iter().any(|h| h.id == "media_prev"));
+        assert!(!dhits.iter().any(|h| h.id == "media_next"));
+        assert!(dhits.iter().any(|h| h.id == "media_play"));
     }
 }

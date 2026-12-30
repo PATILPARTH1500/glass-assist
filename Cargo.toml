@@ -19,7 +19,7 @@ futures-util = "0.3"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = true
 codegen-units = 1
 strip = true
