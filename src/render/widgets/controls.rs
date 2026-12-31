@@ -1,6 +1,6 @@
 use crate::render::glass::{
-    draw_glass_slab, draw_glass_slab_rim, fill_rounded_rect, stroke_rounded_rect, FontEngine,
-    Hitbox,
+    draw_glass_slab, draw_glass_slab_rim, draw_line, fill_circle, fill_rounded_rect, stroke_circle,
+    stroke_rounded_rect, FontEngine, Hitbox,
 };
 use crate::render::widgets::{draw_widget_header, widget_window_size};
 use crate::services::controls::SystemSnapshot;
@@ -8,6 +8,16 @@ use crate::state::{PinMode, WidgetKind};
 use crate::wallpaper::WallpaperCache;
 use crate::x11_window::HUB_GUTTER;
 use tiny_skia::Pixmap;
+
+/// Exact slider track X and width inside the Controls widget's local coordinate space.
+pub fn controls_slider_track_x_w() -> (f32, f32) {
+    let (ww, _) = widget_window_size(WidgetKind::Controls);
+    let sx = HUB_GUTTER as f32;
+    let sw = (ww - HUB_GUTTER * 2) as f32;
+    let cx = sx + 16.0;
+    let cw = sw - 32.0;
+    (cx + 12.0, cw - 24.0)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_controls(
@@ -41,17 +51,35 @@ pub fn render_controls(
     let cw = sw - 32.0;
 
     let vy = content_y + 4.0;
-    fill_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, [255, 255, 255, 190]);
-    stroke_rounded_rect(&mut pm, cx, vy, cw, 62.0, 16.0, 1.0, [15, 23, 42, 26]);
+    fill_rounded_rect(&mut pm, cx, vy, cw, 68.0, 16.0, [255, 255, 255, 194]);
+    stroke_rounded_rect(&mut pm, cx, vy, cw, 68.0, 16.0, 1.0, [15, 23, 42, 26]);
 
+    let max_vol = sys.max_volume_pct.max(100);
     let vol_lbl = if sys.muted {
-        "Volume · Muted".into()
+        format!("Muted ({}%)", sys.volume_pct)
     } else {
         format!("Volume · {}%", sys.volume_pct)
     };
     fonts.draw_text_opts(
-        &mut pm, &vol_lbl, cx + 12.0, vy + 18.0, 12.0, true, false,
-        [15, 23, 42, 244], false, false, true, false, false,
+        &mut pm,
+        &vol_lbl,
+        cx + 12.0,
+        vy + 18.0,
+        12.0,
+        true,
+        false,
+        if sys.muted {
+            [100, 116, 139, 235]
+        } else if sys.volume_pct > 100 {
+            [194, 65, 12, 248]
+        } else {
+            [15, 23, 42, 246]
+        },
+        false,
+        false,
+        true,
+        false,
+        false,
     );
 
     let mut bx = cx + cw - 10.0;
@@ -62,34 +90,108 @@ pub fn render_controls(
     ] {
         bx -= w;
         let hover = hover_id == Some(id);
+        let pressed = pressed_id == Some(id);
         let active = id == "ctrl_mute" && sys.muted;
         fill_rounded_rect(
-            &mut pm, bx, vy + 7.0, w, 23.0, 11.5,
-            if active { [220, 38, 38, 235] } else { [255, 255, 255, if hover { 250 } else { 220 }] },
+            &mut pm,
+            bx,
+            vy + 7.0,
+            w,
+            23.0,
+            11.5,
+            if active {
+                [220, 38, 38, 235]
+            } else if pressed {
+                [15, 23, 42, 34]
+            } else if hover {
+                [15, 23, 42, 18]
+            } else {
+                [255, 255, 255, 224]
+            },
         );
-        stroke_rounded_rect(&mut pm, bx, vy + 7.0, w, 23.0, 11.5, 1.0, [15, 23, 42, if active { 40 } else { 32 }]);
+        stroke_rounded_rect(
+            &mut pm,
+            bx,
+            vy + 7.0,
+            w,
+            23.0,
+            11.5,
+            1.0,
+            [15, 23, 42, if active { 40 } else if hover { 52 } else { 32 }],
+        );
         fonts.draw_text_opts(
-            &mut pm, lbl, bx + w * 0.5, vy + 18.5, 11.0, true, false,
+            &mut pm,
+            lbl,
+            bx + w * 0.5,
+            vy + 18.5,
+            11.0,
+            true,
+            false,
             if active { [255, 255, 255, 255] } else { [15, 23, 42, 244] },
-            true, false, true, false, false,
+            true,
+            false,
+            true,
+            false,
+            false,
         );
         hitboxes.push(Hitbox::new(id, bx, vy + 7.0, w, 23.0));
         bx -= 6.0;
     }
 
-    let bar_x = cx + 12.0;
-    let bar_y = vy + 43.0;
-    let bar_w = cw - 24.0;
-    fill_rounded_rect(&mut pm, bar_x, bar_y, bar_w, 7.0, 3.5, [15, 23, 42, 22]);
-    let vfrac = (sys.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
-    if vfrac > 0.01 && !sys.muted {
-        fill_rounded_rect(&mut pm, bar_x, bar_y, (bar_w * vfrac).max(7.0), 7.0, 3.5, [2, 132, 199, 242]);
+    // Interactive precision volume slider track (click or drag anywhere for exact 1% control!)
+    let (bar_x, bar_w) = controls_slider_track_x_w();
+    let bar_h = 8.0;
+    let bar_y = vy + 45.0;
+    let bar_cy = bar_y + bar_h * 0.5;
+    let slider_hover = hover_id == Some("ctrl_vol_slider");
+    let slider_pressed = pressed_id == Some("ctrl_vol_slider");
+
+    fill_rounded_rect(&mut pm, bar_x, bar_y, bar_w, bar_h, 4.0, [15, 23, 42, 24]);
+
+    let vfrac = (sys.volume_pct as f32 / max_vol as f32).clamp(0.0, 1.0);
+    let accent = if sys.muted {
+        [148, 163, 184, 210]
+    } else if sys.volume_pct > 100 {
+        [234, 88, 12, 242]
+    } else {
+        [2, 132, 199, 245]
+    };
+    if vfrac > 0.005 {
+        fill_rounded_rect(&mut pm, bar_x, bar_y, (bar_w * vfrac).max(8.0), bar_h, 4.0, accent);
     }
 
-    let grid_y = vy + 74.0;
+    // Subtle 100% reference tick when GNOME Over-Amplification (150%) is enabled
+    if max_vol > 100 {
+        let tick_x = bar_x + bar_w * (100.0 / max_vol as f32);
+        draw_line(&mut pm, tick_x, bar_y - 2.0, tick_x, bar_y + bar_h + 2.0, 1.3, [15, 23, 42, 72]);
+    }
+
+    // Crisp tactile circular slider thumb knob
+    let thumb_x = bar_x + bar_w * vfrac;
+    let thumb_r = if slider_pressed {
+        8.5
+    } else if slider_hover {
+        8.0
+    } else {
+        7.0
+    };
+    fill_circle(&mut pm, thumb_x, bar_cy + 1.0, thumb_r + 1.2, [15, 23, 42, 28]);
+    fill_circle(&mut pm, thumb_x, bar_cy, thumb_r, [255, 255, 255, 255]);
+    stroke_circle(&mut pm, thumb_x, bar_cy, thumb_r, 1.8, accent);
+
+    // Generous hitbox for easy clicking & dragging along the track
+    hitboxes.push(Hitbox::new(
+        "ctrl_vol_slider",
+        bar_x - 8.0,
+        bar_y - 10.0,
+        bar_w + 16.0,
+        bar_h + 20.0,
+    ));
+
+    let grid_y = vy + 78.0;
     let gap = 10.0;
     let tile_w = (cw - gap) * 0.5;
-    let tile_h = 54.0;
+    let tile_h = 52.0;
 
     let tiles = [
         ("ctrl_screenshot", "Screenshot", "Interactive", false),
@@ -115,25 +217,92 @@ pub fn render_controls(
         let ty = grid_y + row as f32 * (tile_h + gap);
         let hover = hover_id == Some(*id);
         fill_rounded_rect(
-            &mut pm, tx, ty, tile_w, tile_h, 15.0,
+            &mut pm,
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            15.0,
             if *active { [2, 132, 199, 28] } else { [255, 255, 255, if hover { 240 } else { 190 }] },
         );
         stroke_rounded_rect(
-            &mut pm, tx, ty, tile_w, tile_h, 15.0, 1.0,
+            &mut pm,
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            15.0,
+            1.0,
             if *active { [2, 132, 199, 125] } else { [15, 23, 42, if hover { 46 } else { 26 }] },
         );
         fonts.draw_text_opts(
-            &mut pm, title, tx + 12.0, ty + 20.0, 12.5, true, false,
+            &mut pm,
+            title,
+            tx + 12.0,
+            ty + 19.0,
+            12.5,
+            true,
+            false,
             if *active { [3, 105, 161, 255] } else { [15, 23, 42, 246] },
-            false, false, true, false, false,
+            false,
+            false,
+            true,
+            false,
+            false,
         );
         fonts.draw_text_opts(
-            &mut pm, sub, tx + 12.0, ty + 37.0, 10.5, false, false,
-            [71, 85, 105, 220], false, false, true, false, false,
+            &mut pm,
+            sub,
+            tx + 12.0,
+            ty + 36.0,
+            10.5,
+            false,
+            false,
+            [71, 85, 105, 220],
+            false,
+            false,
+            true,
+            false,
+            false,
         );
         hitboxes.push(Hitbox::new(*id, tx, ty, tile_w, tile_h));
     }
 
     draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 26.0);
     (pm, hitboxes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_controls_renders_interactive_volume_slider_hitbox() {
+        let fonts = FontEngine::new();
+        let wp = WallpaperCache::empty(1920, 1080);
+        let sys = SystemSnapshot {
+            volume_pct: 83,
+            muted: false,
+            max_volume_pct: 150,
+            ..Default::default()
+        };
+        let (_, hits) = render_controls(
+            &fonts,
+            &wp,
+            &sys,
+            PinMode::Top,
+            false,
+            false,
+            None,
+            None,
+            None,
+            0.0,
+            0.0,
+        );
+        let slider = hits
+            .iter()
+            .find(|h| h.id == "ctrl_vol_slider")
+            .expect("interactive volume slider hitbox missing");
+        assert!(slider.w > 200.0 && slider.h >= 24.0);
+    }
 }

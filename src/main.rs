@@ -6,7 +6,7 @@ use glass_assist::render::ball::{render_ball, BallRenderInput};
 use glass_assist::render::glass::{render_without_shell, FontEngine, Hitbox};
 use glass_assist::render::menu::{render_menu, MenuRenderInput, MENU_WIN_H, MENU_WIN_W};
 use glass_assist::render::widgets::checklist::render_checklist;
-use glass_assist::render::widgets::controls::render_controls;
+use glass_assist::render::widgets::controls::{controls_slider_track_x_w, render_controls};
 use glass_assist::render::widgets::focus::render_focus;
 use glass_assist::render::widgets::iphone::render_iphone;
 use glass_assist::render::widgets::spotify::render_spotify;
@@ -14,8 +14,8 @@ use glass_assist::render::widgets::system::render_system;
 use glass_assist::render::widgets::widget_window_size;
 use glass_assist::services::ancs::{run_ancs_loop, AncsCommand, AncsSnapshot};
 use glass_assist::services::controls::{
-    query_volume_async, run_control_action, send_desktop_notification, ControlAction,
-    SystemSampler, SystemSnapshot,
+    run_control_action, run_volume_worker, send_desktop_notification, slider_x_to_volume_pct,
+    ControlAction, SystemSampler, SystemSnapshot, VolumeCommand,
 };
 use glass_assist::services::mpris::{run_mpris_loop, MediaCommand, MediaSnapshot};
 use glass_assist::services::tray::{run_tray_service, TrayEvent};
@@ -50,14 +50,14 @@ enum BgEvent {
     Media(MediaSnapshot),
     Ancs(AncsSnapshot),
     Tray(TrayEvent),
-    Volume(u8, bool),
+    Volume(u8, bool, u8),
 }
 
 enum BgCommand {
     Media(MediaCommand),
     Ancs(AncsCommand),
     Control(ControlAction),
-    RefreshVolume,
+    Volume(VolumeCommand),
     Notify(String, String),
 }
 
@@ -329,12 +329,15 @@ fn main() {
                 }
             });
 
-            let ev_v0 = bg_ev_tx.clone();
-            let w_v0 = Arc::clone(&wake_bg);
+            let (vol_cmd_tx, vol_cmd_rx) = tokio_mpsc::unbounded_channel::<VolumeCommand>();
+            let ev_v = bg_ev_tx.clone();
+            let w_v = Arc::clone(&wake_bg);
             tokio::spawn(async move {
-                let (vol, muted) = query_volume_async().await;
-                let _ = ev_v0.send(BgEvent::Volume(vol, muted));
-                w_v0.wake();
+                run_volume_worker(vol_cmd_rx, move |vol, muted, max_vol| {
+                    let _ = ev_v.send(BgEvent::Volume(vol, muted, max_vol));
+                    w_v.wake();
+                })
+                .await;
             });
 
             while let Some(cmd) = bg_cmd_rx.recv().await {
@@ -346,23 +349,12 @@ fn main() {
                         let _ = ancs_cmd_tx.send(ac);
                     }
                     BgCommand::Control(ca) => {
-                        let ev_c = bg_ev_tx.clone();
-                        let w_c = Arc::clone(&wake_bg);
                         tokio::spawn(async move {
-                            if let Some((vol, muted)) = run_control_action(ca).await {
-                                let _ = ev_c.send(BgEvent::Volume(vol, muted));
-                                w_c.wake();
-                            }
+                            let _ = run_control_action(ca).await;
                         });
                     }
-                    BgCommand::RefreshVolume => {
-                        let ev_v = bg_ev_tx.clone();
-                        let w_v = Arc::clone(&wake_bg);
-                        tokio::spawn(async move {
-                            let (vol, muted) = query_volume_async().await;
-                            let _ = ev_v.send(BgEvent::Volume(vol, muted));
-                            w_v.wake();
-                        });
+                    BgCommand::Volume(vc) => {
+                        let _ = vol_cmd_tx.send(vc);
                     }
                     BgCommand::Notify(title, body) => {
                         tokio::spawn(async move {
@@ -377,7 +369,7 @@ fn main() {
     let mut media = MediaSnapshot::default();
     let mut ancs = AncsSnapshot::default();
     let mut sys_sampler = SystemSampler::new();
-    let mut sys_snap: SystemSnapshot = sys_sampler.sample_proc(50, false);
+    let mut sys_snap: SystemSnapshot = sys_sampler.sample_proc(50, false, 100);
     let mut focus_timer = FocusTimerState::default();
 
     let mut ui_states: HashMap<Window, WindowUiState> = HashMap::new();
@@ -387,12 +379,14 @@ fn main() {
     let mut ball_press_root: Option<(i32, i32)> = None;
     let mut ball_drag_started = false;
     let mut ignore_next_reanchor = false;
+    let mut vol_dragging_win: Option<Window> = None;
 
     let mut active_anim: Option<TransitionAnim> = None;
     let mut pending_anim_hits: Option<Vec<Hitbox>> = None;
 
     let mut reset_confirm_until: Option<Instant> = None;
     let mut last_sys_sample = Instant::now();
+    let mut last_vol_poll = Instant::now();
     let mut last_day_key = today_key();
     let mut last_wp_check = Instant::now();
     let mut dirty_windows: Vec<Window> = vec![hub_win];
@@ -685,6 +679,8 @@ fn main() {
         // 3. Adaptive poll timeout (wakes instantaneously on X11 PresentComplete VSync!)
         let sys_visible = hub_mode == HubMode::Widget(WidgetKind::System)
             || popouts.values().any(|k| *k == WidgetKind::System);
+        let controls_visible = hub_mode == HubMode::Widget(WidgetKind::Controls)
+            || popouts.values().any(|k| *k == WidgetKind::Controls);
 
         let timeout_ms: i32 = if let Some(ref anim) = active_anim {
             if anim.awaiting_vsync_serial.is_some() {
@@ -698,6 +694,8 @@ fn main() {
             }
         } else if focus_timer.running || reset_confirm_until.is_some() {
             250
+        } else if controls_visible {
+            1500
         } else if sys_visible {
             2000
         } else {
@@ -749,8 +747,20 @@ fn main() {
 
         if sys_visible && now.duration_since(last_sys_sample) >= Duration::from_secs(2) {
             last_sys_sample = now;
-            sys_snap = sys_sampler.sample_proc(sys_snap.volume_pct, sys_snap.muted);
+            sys_snap = sys_sampler.sample_proc(
+                sys_snap.volume_pct,
+                sys_snap.muted,
+                sys_snap.max_volume_pct,
+            );
             mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+        }
+
+        if controls_visible
+            && vol_dragging_win.is_none()
+            && now.duration_since(last_vol_poll) >= Duration::from_millis(1500)
+        {
+            last_vol_poll = now;
+            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::Refresh));
         }
 
         if now.duration_since(last_wp_check) >= Duration::from_secs(20) {
@@ -779,10 +789,13 @@ fn main() {
                     ancs = snap;
                     mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                 }
-                BgEvent::Volume(vol, muted) => {
-                    sys_snap.volume_pct = vol;
-                    sys_snap.muted = muted;
-                    mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                BgEvent::Volume(vol, muted, max_vol) => {
+                    sys_snap.max_volume_pct = max_vol.max(100);
+                    if vol_dragging_win.is_none() {
+                        sys_snap.volume_pct = vol;
+                        sys_snap.muted = muted;
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                    }
                 }
                 BgEvent::Tray(TrayEvent::ToggleMenu) => {
                     let next = if hub_mode == HubMode::Ball {
@@ -922,6 +935,30 @@ fn main() {
                     root_x,
                     root_y,
                 } => {
+                    if vol_dragging_win == Some(win) {
+                        let (local_bar_x, bar_w) = controls_slider_track_x_w();
+                        let offset_x = if win == hub_win {
+                            let (cw, ch, cg) = hub_dims(HubMode::Widget(WidgetKind::Controls));
+                            hub_mode_offset(hub_anchor, cw, ch, cg).0 as f32
+                        } else {
+                            0.0
+                        };
+                        let pct = slider_x_to_volume_pct(
+                            x,
+                            offset_x + local_bar_x,
+                            bar_w,
+                            sys_snap.max_volume_pct.max(100),
+                        );
+                        if pct != sys_snap.volume_pct || (pct > 0 && sys_snap.muted) {
+                            sys_snap.volume_pct = pct;
+                            if pct > 0 {
+                                sys_snap.muted = false;
+                            }
+                            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(pct)));
+                            mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                        }
+                        continue;
+                    }
                     if win == hub_win
                         && hub_mode == HubMode::Ball
                         && active_anim.is_none()
@@ -1004,6 +1041,8 @@ fn main() {
                     if button == 4 || button == 5 {
                         let is_iphone = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Iphone))
                             || popouts.get(&win) == Some(&WidgetKind::Iphone);
+                        let is_controls = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Controls))
+                            || popouts.get(&win) == Some(&WidgetKind::Controls);
                         if is_iphone {
                             if let Some(u) = ui_states.get_mut(&win) {
                                 let max_scroll = ancs.notifications.len().saturating_sub(4);
@@ -1014,6 +1053,16 @@ fn main() {
                                 }
                                 mark_dirty(&mut dirty_windows, win);
                             }
+                        } else if is_controls {
+                            let max_vol = sys_snap.max_volume_pct.max(100) as i32;
+                            let delta = if button == 4 { 2 } else { -2 };
+                            let next_pct = (sys_snap.volume_pct as i32 + delta).clamp(0, max_vol) as u8;
+                            sys_snap.volume_pct = next_pct;
+                            if delta > 0 && next_pct > 0 {
+                                sys_snap.muted = false;
+                            }
+                            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(next_pct)));
+                            mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                         }
                         continue;
                     }
@@ -1021,6 +1070,32 @@ fn main() {
                         continue;
                     }
                     let hid = ui_states.get(&win).and_then(|u| u.hit_test(x, y));
+                    if hid.as_deref() == Some("ctrl_vol_slider") {
+                        let (local_bar_x, bar_w) = controls_slider_track_x_w();
+                        let offset_x = if win == hub_win {
+                            let (cw, ch, cg) = hub_dims(HubMode::Widget(WidgetKind::Controls));
+                            hub_mode_offset(hub_anchor, cw, ch, cg).0 as f32
+                        } else {
+                            0.0
+                        };
+                        let pct = slider_x_to_volume_pct(
+                            x,
+                            offset_x + local_bar_x,
+                            bar_w,
+                            sys_snap.max_volume_pct.max(100),
+                        );
+                        vol_dragging_win = Some(win);
+                        if let Some(u) = ui_states.get_mut(&win) {
+                            u.pressed_id = Some("ctrl_vol_slider".into());
+                        }
+                        sys_snap.volume_pct = pct;
+                        if pct > 0 {
+                            sys_snap.muted = false;
+                        }
+                        let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(pct)));
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                        continue;
+                    }
                     if win == hub_win && hub_mode == HubMode::Ball && hid.as_deref() == Some("orb_main") {
                         ball_press_root = Some((root_x, root_y));
                         ball_drag_started = false;
@@ -1079,6 +1154,33 @@ fn main() {
                         } else {
                             mark_dirty(&mut dirty_windows, win);
                         }
+                        continue;
+                    }
+
+                    if vol_dragging_win == Some(win) {
+                        let (local_bar_x, bar_w) = controls_slider_track_x_w();
+                        let offset_x = if win == hub_win {
+                            let (cw, ch, cg) = hub_dims(HubMode::Widget(WidgetKind::Controls));
+                            hub_mode_offset(hub_anchor, cw, ch, cg).0 as f32
+                        } else {
+                            0.0
+                        };
+                        let pct = slider_x_to_volume_pct(
+                            x,
+                            offset_x + local_bar_x,
+                            bar_w,
+                            sys_snap.max_volume_pct.max(100),
+                        );
+                        vol_dragging_win = None;
+                        if let Some(u) = ui_states.get_mut(&win) {
+                            u.pressed_id = None;
+                        }
+                        sys_snap.volume_pct = pct;
+                        if pct > 0 {
+                            sys_snap.muted = false;
+                        }
+                        let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(pct)));
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                         continue;
                     }
 
@@ -1398,13 +1500,22 @@ fn handle_action<F>(
             mark_all_dirty(dirty, hub_win, popouts);
         }
         "ctrl_vol_up" => {
-            let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::VolumeDelta(5)));
+            let max_vol = sys_snap.max_volume_pct.max(100) as i32;
+            let next_pct = (sys_snap.volume_pct as i32 + 5).clamp(0, max_vol) as u8;
+            sys_snap.volume_pct = next_pct;
+            sys_snap.muted = false;
+            mark_all_dirty(dirty, hub_win, popouts);
+            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(next_pct)));
         }
         "ctrl_vol_down" => {
-            let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::VolumeDelta(-5)));
+            let max_vol = sys_snap.max_volume_pct.max(100) as i32;
+            let next_pct = (sys_snap.volume_pct as i32 - 5).clamp(0, max_vol) as u8;
+            sys_snap.volume_pct = next_pct;
+            mark_all_dirty(dirty, hub_win, popouts);
+            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::SetExact(next_pct)));
         }
         "ctrl_mute" => {
-            let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::ToggleMute));
+            let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::ToggleMute));
         }
         "ctrl_screenshot" => {
             let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::ScreenshotPortal));
@@ -1416,10 +1527,14 @@ fn handle_action<F>(
             if let Some(k) = other.strip_prefix("open:") {
                 if let Some(kind) = WidgetKind::ALL.iter().copied().find(|wk| wk.key() == k) {
                     if kind == WidgetKind::System {
-                        *sys_snap = sys_sampler.sample_proc(sys_snap.volume_pct, sys_snap.muted);
+                        *sys_snap = sys_sampler.sample_proc(
+                            sys_snap.volume_pct,
+                            sys_snap.muted,
+                            sys_snap.max_volume_pct,
+                        );
                     }
                     if kind == WidgetKind::Controls {
-                        let _ = bg_cmd_tx.send(BgCommand::RefreshVolume);
+                        let _ = bg_cmd_tx.send(BgCommand::Volume(VolumeCommand::Refresh));
                     }
                     if kind == WidgetKind::Iphone {
                         let _ = bg_cmd_tx.send(BgCommand::Ancs(AncsCommand::MarkAllRead));

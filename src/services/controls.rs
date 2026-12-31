@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
+use tokio::sync::mpsc;
 use zbus::zvariant::Value;
 use zbus::{Connection, Proxy};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SystemSnapshot {
     pub cpu_pct: f32,
     pub ram_used_gb: f32,
@@ -13,14 +14,72 @@ pub struct SystemSnapshot {
     pub uptime_str: String,
     pub volume_pct: u8,
     pub muted: bool,
+    pub max_volume_pct: u8,
+}
+
+impl Default for SystemSnapshot {
+    fn default() -> Self {
+        Self {
+            cpu_pct: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            battery_pct: None,
+            uptime_str: String::new(),
+            volume_pct: 50,
+            muted: false,
+            max_volume_pct: 100,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum ControlAction {
     VolumeDelta(i32),
+    SetVolume(u8),
     ToggleMute,
     ScreenshotPortal,
     LockScreen,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum VolumeCommand {
+    Refresh,
+    Delta(i32),
+    SetExact(u8),
+    ToggleMute,
+}
+
+/// Convert a pointer X coordinate over a slider track `[bar_x, bar_x + bar_w]`
+/// into an exact clamped volume percentage `0..=max_pct`.
+pub fn slider_x_to_volume_pct(x: f32, bar_x: f32, bar_w: f32, max_pct: u8) -> u8 {
+    if bar_w <= 1.0 {
+        return 0;
+    }
+    let frac = ((x - bar_x) / bar_w).clamp(0.0, 1.0);
+    (frac * max_pct as f32).round().clamp(0.0, max_pct as f32) as u8
+}
+
+/// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` output (e.g. `Volume: 0.83` or `Volume: 0.40 [MUTED]`).
+pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
+    let line = output.lines().next()?.trim();
+    let muted = line.contains("MUTED");
+    let raw = line.split_whitespace().nth(1)?.parse::<f32>().ok()?;
+    let pct = (raw * 100.0).round().clamp(0.0, 150.0) as u8;
+    Some((pct, muted))
+}
+
+pub fn query_max_volume_pct() -> u8 {
+    let Ok(out) = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.sound", "allow-volume-above-100-percent"])
+        .output()
+    else {
+        return 100;
+    };
+    if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
+        150
+    } else {
+        100
+    }
 }
 
 pub fn parse_proc_meminfo(content: &str) -> (f32, f32) {
@@ -66,7 +125,7 @@ impl SystemSampler {
     }
 
     /// Pure `/proc` and `/sys` sample — zero subprocesses, safe for the main UI thread.
-    pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool) -> SystemSnapshot {
+    pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool, max_vol: u8) -> SystemSnapshot {
         let cpu_pct = if let Ok(raw) = fs::read_to_string("/proc/stat") {
             if let Some((tot, idle)) = parse_proc_stat_cpu(&raw) {
                 let pct = if let Some((pt, pi)) = self.prev_cpu {
@@ -104,6 +163,7 @@ impl SystemSampler {
             uptime_str,
             volume_pct: prev_vol,
             muted: prev_muted,
+            max_volume_pct: max_vol,
         }
     }
 }
@@ -149,44 +209,114 @@ pub fn read_volume() -> (u8, bool) {
     {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
-            let muted = s.contains("MUTED");
-            let vol = s
-                .split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<f32>().ok())
-                .map(|v| (v * 100.0).round().clamp(0.0, 150.0) as u8)
-                .unwrap_or(50);
-            return (vol, muted);
+            if let Some(parsed) = parse_wpctl_volume(&s) {
+                return parsed;
+            }
         }
     }
     (50, false)
 }
 
-pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
-    match action {
-        ControlAction::VolumeDelta(delta) => {
-            let arg = if delta >= 0 {
-                format!("{}%+", delta)
-            } else {
-                format!("{}%-", -delta)
-            };
-            tokio::task::spawn_blocking(move || {
-                let _ = Command::new("wpctl")
-                    .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &arg])
-                    .status();
-                read_volume()
-            })
-            .await
-            .ok()
+fn apply_volume_exact(pct: u8, max_pct: u8) -> (u8, bool) {
+    let clamped = pct.min(max_pct);
+    let val = format!("{:.2}", clamped as f32 / 100.0);
+    let limit = format!("{:.2}", max_pct as f32 / 100.0);
+    if clamped > 0 {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            .status();
+    }
+    let _ = Command::new("wpctl")
+        .args(["set-volume", "-l", &limit, "@DEFAULT_AUDIO_SINK@", &val])
+        .status();
+    read_volume()
+}
+
+/// Serialized volume worker: eliminates concurrent `wpctl` races on rapid clicks
+/// and coalesces high-rate slider drags into the latest exact target percentage.
+pub async fn run_volume_worker(
+    mut rx: mpsc::UnboundedReceiver<VolumeCommand>,
+    on_update: impl Fn(u8, bool, u8) + Send + Sync + 'static,
+) {
+    let max_vol = tokio::task::spawn_blocking(query_max_volume_pct)
+        .await
+        .unwrap_or(100);
+    let (v0, m0) = tokio::task::spawn_blocking(read_volume)
+        .await
+        .unwrap_or((50, false));
+    let mut max_pct = max_vol.max(if v0 > 100 { 150 } else { 100 });
+    on_update(v0, m0, max_pct);
+
+    while let Some(first) = rx.recv().await {
+        // Coalesce burst of queued commands (e.g. slider drag or rapid +/- taps)
+        let mut pending = first;
+        let mut acc_delta: i32 = match first {
+            VolumeCommand::Delta(d) => d,
+            _ => 0,
+        };
+        let mut saw_non_delta = !matches!(first, VolumeCommand::Delta(_));
+
+        while let Ok(next) = rx.try_recv() {
+            match next {
+                VolumeCommand::Delta(d) if !saw_non_delta => {
+                    acc_delta += d;
+                    pending = VolumeCommand::Delta(acc_delta);
+                }
+                VolumeCommand::SetExact(p) => {
+                    saw_non_delta = true;
+                    pending = VolumeCommand::SetExact(p);
+                }
+                VolumeCommand::ToggleMute => {
+                    saw_non_delta = true;
+                    pending = VolumeCommand::ToggleMute;
+                }
+                VolumeCommand::Refresh => {
+                    if !saw_non_delta && acc_delta == 0 {
+                        pending = VolumeCommand::Refresh;
+                    }
+                }
+                VolumeCommand::Delta(d) => {
+                    acc_delta = d;
+                    saw_non_delta = false;
+                    pending = VolumeCommand::Delta(d);
+                }
+            }
         }
-        ControlAction::ToggleMute => tokio::task::spawn_blocking(|| {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .status();
-            read_volume()
+
+        let (vol, muted, new_max) = tokio::task::spawn_blocking(move || match pending {
+            VolumeCommand::Refresh => {
+                let m = query_max_volume_pct();
+                let (v, mu) = read_volume();
+                (v, mu, m.max(if v > 100 { 150 } else { 100 }))
+            }
+            VolumeCommand::SetExact(target) => {
+                let (v, mu) = apply_volume_exact(target, max_pct);
+                (v, mu, max_pct)
+            }
+            VolumeCommand::Delta(delta) => {
+                let (cur, _was_muted) = read_volume();
+                let target = (cur as i32 + delta).clamp(0, max_pct as i32) as u8;
+                let (v, mu) = apply_volume_exact(target, max_pct);
+                (v, mu, max_pct)
+            }
+            VolumeCommand::ToggleMute => {
+                let _ = Command::new("wpctl")
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                    .status();
+                let (v, mu) = read_volume();
+                (v, mu, max_pct)
+            }
         })
         .await
-        .ok(),
+        .unwrap_or((50, false, max_pct));
+
+        max_pct = new_max;
+        on_update(vol, muted, max_pct);
+    }
+}
+
+pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
+    match action {
         ControlAction::LockScreen => {
             let _ = tokio::task::spawn_blocking(|| {
                 let _ = Command::new("loginctl").arg("lock-session").spawn();
@@ -196,6 +326,9 @@ pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
         }
         ControlAction::ScreenshotPortal => {
             let _ = trigger_screenshot_portal().await;
+            None
+        }
+        ControlAction::VolumeDelta(_) | ControlAction::SetVolume(_) | ControlAction::ToggleMute => {
             None
         }
     }
@@ -261,5 +394,27 @@ mod tests {
         let (total_jiffies, idle_jiffies) = parse_proc_stat_cpu(stat).unwrap();
         assert_eq!(total_jiffies, 1000);
         assert_eq!(idle_jiffies, 850);
+    }
+
+    #[test]
+    fn test_wpctl_volume_parser_handles_normal_muted_and_overamp() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.83\n"), Some((83, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.40 [MUTED]\n"), Some((40, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.50\n"), Some((150, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.53\n"), Some((150, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.00\n"), Some((0, false)));
+    }
+
+    #[test]
+    fn test_slider_x_to_volume_pct_is_pixel_accurate() {
+        assert_eq!(slider_x_to_volume_pct(48.0, 48.0, 264.0, 100), 0);
+        assert_eq!(slider_x_to_volume_pct(180.0, 48.0, 264.0, 100), 50);
+        assert_eq!(slider_x_to_volume_pct(312.0, 48.0, 264.0, 100), 100);
+        // Over-amplification (150% max): 2/3 along bar = 100%
+        assert_eq!(slider_x_to_volume_pct(48.0 + 176.0, 48.0, 264.0, 150), 100);
+        assert_eq!(slider_x_to_volume_pct(48.0 + 264.0, 48.0, 264.0, 150), 150);
+        // Clamping beyond track edges
+        assert_eq!(slider_x_to_volume_pct(0.0, 48.0, 264.0, 100), 0);
+        assert_eq!(slider_x_to_volume_pct(999.0, 48.0, 264.0, 150), 150);
     }
 }
