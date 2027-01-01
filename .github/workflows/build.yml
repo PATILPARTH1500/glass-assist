@@ -98,3 +98,14 @@ jobs:
               --title "Glass Assist (Latest · ${SHORT_SHA})" \
               --notes "Rolling latest build from \`main\` (\`${SHORT_SHA}\`). Existing installations auto-update from this release."
           fi
+      - name: Publish direct download links to Actions summary
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          {
+            echo "## Glass Assist — Latest Build (\`${SHORT_SHA}\`)"
+            echo ""
+            echo "- **Windows (\`.exe\`):** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/glass-assist-windows-x86_64.exe"
+            echo "- **Linux (\`x86_64\`):** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/glass-assist-linux-x86_64"
+            echo "- **Latest Release Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest"
+            echo "- **Auto-Update Manifest:** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/update.json"
+          } >> "$GITHUB_STEP_SUMMARY"

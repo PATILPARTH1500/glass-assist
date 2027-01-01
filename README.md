@@ -28,7 +28,9 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
 
 #### Option 1: Download Pre-built `glass-assist.exe` (Recommended — No Rust Required)
 
-1. Download **`glass-assist-windows-x86_64.exe`** directly from the [**Latest Release**](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest) (auto-updated on every push to `main`).
+1. Download **`glass-assist-windows-x86_64.exe`** directly:
+   - Direct link: https://github.com/PATILPARTH1500/glass-assist/releases/download/latest/glass-assist-windows-x86_64.exe
+   - Or open the [**Latest Release**](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest) page (auto-updated on every push to `main`).
 2. Move it to a permanent folder, for example:
    ```powershell
    %LOCALAPPDATA%\GlassAssist\glass-assist.exe
@@ -93,14 +95,13 @@ cargo build --release
    systemd-run --user --unit=glass-assist --collect ~/.local/bin/glass-assist
    ```
 
-#### Option 2: Download Pre-built Linux Binary (GitHub Actions)
+#### Option 2: Download Pre-built Linux Binary (Latest Release)
 
-1. Open the [**Actions**](https://github.com/PATILPARTH1500/glass-assist/actions) tab and click the latest green **Build & Release** run.
-2. Download **`glass-assist-linux-x86_64`** and extract `glass-assist`.
-3. Make it executable and run it:
+1. Download **`glass-assist-linux-x86_64`** directly from the [**Latest Release**](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest):
    ```bash
-   chmod +x glass-assist
-   mv glass-assist ~/.local/bin/glass-assist
+   curl -fsSL https://github.com/PATILPARTH1500/glass-assist/releases/download/latest/glass-assist-linux-x86_64 \
+     -o ~/.local/bin/glass-assist
+   chmod +x ~/.local/bin/glass-assist
    ~/.local/bin/glass-assist &
    ```
 
