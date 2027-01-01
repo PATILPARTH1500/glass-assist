@@ -19,6 +19,129 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
   6. **System** — Lightweight live CPU %, RAM usage, battery %, and uptime (`/proc` on Linux, Win32 APIs on Windows).
 - **Native System Tray** — `StatusNotifierItem` + `dbusmenu` on Linux, native `Shell_NotifyIconW` tray menu on Windows (including Start on Login / Start with Windows).
 
+---
+
+## Installation Guide
+
+### Windows 10 / 11
+
+#### Option 1: Download Pre-built `glass-assist.exe` (Recommended — No Rust Required)
+
+1. Open the [**Actions**](https://github.com/PATILPARTH1500/glass-assist/actions) tab in this repository and click the latest green **Build & Release** workflow run.
+2. Scroll down to **Artifacts** and download **`glass-assist-windows-x86_64`**.
+3. Extract the `.zip` archive and move `glass-assist.exe` to a permanent folder, for example:
+   ```powershell
+   %LOCALAPPDATA%\GlassAssist\glass-assist.exe
+   ```
+4. Double-click **`glass-assist.exe`** to launch it (it runs silently with no console window and places the floating Assistive Ball in the top-right corner).
+   > If Windows SmartScreen prompts because the binary is unsigned, click **More info → Run anyway**.
+5. **Start with Windows (optional):** Right-click the **Glass Assist** icon in the Windows system tray and click **Toggle Start with Windows** (adds/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\GlassAssist`).
+
+#### Option 2: Build from Source on Windows
+
+**Prerequisites:**
+- [Git for Windows](https://git-scm.com/download/win)
+- [Rustup (MSVC toolchain)](https://rustup.rs/) with **Visual Studio C++ Build Tools** (Desktop development with C++)
+
+**Build & Run (PowerShell):**
+
+```powershell
+git clone https://github.com/PATILPARTH1500/glass-assist.git
+cd glass-assist
+cargo build --release
+.\target\release\glass-assist.exe
+```
+
+**Data & Uninstall (Windows):**
+- State & checklist data are saved automatically to `%APPDATA%\glass-assist\state.json`.
+- To uninstall: right-click the tray icon → **Toggle Start with Windows** (if enabled) → **Quit Glass Assist**, then delete `glass-assist.exe` and (optionally) `%APPDATA%\glass-assist`.
+
+---
+
+### Linux (Zorin OS / Ubuntu / GNOME — X11 & XWayland)
+
+**Prerequisites:**
+- Linux desktop running **X11** or **Wayland with XWayland** (tested on Zorin OS 18.2 / Ubuntu 24.04 GNOME 46)
+- Zero C GUI dependencies (`sudo apt` is **not** required for GTK/Qt/Electron)
+- Optional runtime tools already installed on GNOME/PipeWire desktops: `wpctl`, `loginctl`, `gsettings`, `bluez` 5.x
+
+#### Option 1: One-Command Build & Install from Source (Recommended)
+
+1. Install the Rust toolchain (user-local, no `sudo` needed) if you don't already have it:
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   source "$HOME/.cargo/env"
+   ```
+2. Clone the repository and run [`install.sh`](install.sh):
+   ```bash
+   git clone https://github.com/PATILPARTH1500/glass-assist.git
+   cd glass-assist
+   chmod +x install.sh
+   ./install.sh
+   ```
+   This builds the stripped LTO release binary and installs:
+   - Binary: `~/.local/bin/glass-assist`
+   - App menu entry: `~/.local/share/applications/glass-assist.desktop`
+   - Login autostart entry: `~/.config/autostart/glass-assist.desktop`
+3. Launch Glass Assist:
+   ```bash
+   ~/.local/bin/glass-assist &
+   ```
+   Or start it in the background managed by `systemd --user`:
+   ```bash
+   systemd-run --user --unit=glass-assist --collect ~/.local/bin/glass-assist
+   ```
+
+#### Option 2: Download Pre-built Linux Binary (GitHub Actions)
+
+1. Open the [**Actions**](https://github.com/PATILPARTH1500/glass-assist/actions) tab and click the latest green **Build & Release** run.
+2. Download **`glass-assist-linux-x86_64`** and extract `glass-assist`.
+3. Make it executable and run it:
+   ```bash
+   chmod +x glass-assist
+   mv glass-assist ~/.local/bin/glass-assist
+   ~/.local/bin/glass-assist &
+   ```
+
+#### Option 3: Run Directly with Cargo
+
+```bash
+git clone https://github.com/PATILPARTH1500/glass-assist.git
+cd glass-assist
+cargo run --release
+```
+
+**Data & Uninstall (Linux):**
+- State & checklist data are saved automatically to `~/.config/glass-assist/state.json`.
+- To uninstall:
+  ```bash
+  systemctl --user stop glass-assist.service 2>/dev/null || pkill glass-assist || true
+  rm -f ~/.local/bin/glass-assist \
+        ~/.local/share/applications/glass-assist.desktop \
+        ~/.config/autostart/glass-assist.desktop
+  # Optional: remove saved checklist history
+  rm -rf ~/.config/glass-assist
+  ```
+
+---
+
+## Connecting iPhone Notifications
+
+### On Windows 10 / 11 (via Microsoft Phone Link)
+1. Open **Microsoft Phone Link** on Windows and pair your iPhone.
+2. In Phone Link settings, enable **Notifications**.
+3. In Windows **Settings → System → Notifications**, ensure notifications are enabled.
+4. Incoming iPhone alerts and Windows notifications will appear inside the **iPhone** widget in Glass Assist.
+
+### On Linux (Native Bluetooth LE ANCS — No iOS App Required)
+iOS sandboxes third-party Wi-Fi apps from reading system notifications, so Glass Assist uses Apple's native **ANCS** GATT service over Bluetooth Low Energy:
+1. Open **Settings → Bluetooth** on your Linux PC and pair your iPhone.
+2. On your iPhone, go to **Settings → Bluetooth** and tap the **`(i)`** button next to your PC's name.
+3. Toggle **Share System Notifications** **ON**.
+4. Live alerts will automatically stream into the **iPhone** widget in Glass Assist.
+
+---
+
 ## Architecture
 
 | Layer | Linux | Windows 10 / 11 |
@@ -30,45 +153,6 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
 | **Volume & Controls** | PipeWire `wpctl`, `loginctl`, XDG Portal | Core Audio `IAudioEndpointVolume`, `LockWorkStation`, `ms-screenclip:` |
 | **iPhone Alerts** | BlueZ 5.x BLE ANCS GATT | WinRT `UserNotificationListener` (via Microsoft Phone Link) |
 | **System Tray** | `StatusNotifierItem` + `dbusmenu` | Win32 `Shell_NotifyIconW` + `HKCU\...\Run` autostart |
-
-## Quick Start
-
-### Windows 10 / 11
-
-#### Option A: Download Pre-built `.exe` (GitHub Actions)
-1. Open the [**Actions**](https://github.com/PATILPARTH1500/glass-assist/actions) tab on GitHub and click the latest green **Build & Release** run.
-2. Download **`glass-assist-windows-x86_64`** and extract `glass-assist.exe`.
-3. Double-click `glass-assist.exe` (no console window, no installer required). Right-click the system tray icon to toggle **Start with Windows**.
-
-#### Option B: Build from Source on Windows
-Requires [Rust (MSVC toolchain)](https://rustup.rs/):
-
-```powershell
-git clone https://github.com/PATILPARTH1500/glass-assist.git
-cd glass-assist
-cargo build --release
-.\target\release\glass-assist.exe
-```
-
-### Linux (Zorin OS / Ubuntu / GNOME)
-
-```bash
-git clone https://github.com/PATILPARTH1500/glass-assist.git
-cd glass-assist
-chmod +x install.sh
-./install.sh
-```
-
-Or run directly with Cargo:
-
-```bash
-cargo run --release
-```
-
-## Connecting iPhone Notifications
-
-- **On Windows:** Pair your iPhone in **Microsoft Phone Link**, enable Notifications in Phone Link, and allow notification access in Windows Settings.
-- **On Linux:** Pair your iPhone in **Settings → Bluetooth**, then on iPhone go to **Settings → Bluetooth → `(i)` next to your PC → Share System Notifications ON**.
 
 ## Testing
 
