@@ -324,6 +324,7 @@ fn get_gnome_wallpaper_path() -> Option<(PathBuf, String)> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

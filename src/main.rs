@@ -274,7 +274,7 @@ fn toggle_autostart_file() {
     }
     #[cfg(target_os = "windows")]
     {
-        use windows::core::{w, PCWSTR};
+        use windows::core::w;
         use windows::Win32::System::Registry::{
             RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
             HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
