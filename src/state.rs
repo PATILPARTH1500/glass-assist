@@ -74,6 +74,30 @@ impl Default for PinMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassStyle {
+    #[default]
+    Frosted,
+    MuelleGlass,
+}
+
+impl GlassStyle {
+    pub fn toggle(self) -> Self {
+        match self {
+            GlassStyle::Frosted => GlassStyle::MuelleGlass,
+            GlassStyle::MuelleGlass => GlassStyle::Frosted,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GlassStyle::Frosted => "Frosted White",
+            GlassStyle::MuelleGlass => "Muelle Glass",
+        }
+    }
+}
+
 fn de_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
@@ -271,6 +295,8 @@ pub struct AppState {
     pub locked: bool,
     #[serde(default)]
     pub pin_mode: PinMode,
+    #[serde(default)]
+    pub glass_style: GlassStyle,
 }
 
 impl Default for AppState {
@@ -283,6 +309,7 @@ impl Default for AppState {
             popout_positions: BTreeMap::new(),
             locked: false,
             pin_mode: PinMode::Top,
+            glass_style: GlassStyle::Frosted,
         }
     }
 }
@@ -496,6 +523,7 @@ impl AppState {
                             popout_positions: BTreeMap::new(),
                             locked: leg.locked,
                             pin_mode,
+                            glass_style: GlassStyle::Frosted,
                         };
                         let _ = migrated.save_atomic(config_path);
                         return migrated;
@@ -952,5 +980,26 @@ mod tests {
         assert!(!st.today().gym);
         assert_eq!(st.weekly_km(), 4);
         assert!(st.days["2026-12-01"].gym);
+    }
+
+    #[test]
+    fn test_glass_style_defaults_to_frosted_and_persists_muelle_glass() {
+        let dir = tmp_dir("glass-style");
+        let cfg = dir.join("state.json");
+        let legacy = dir.join("legacy.json");
+
+        // Legacy / older state.json without `glass_style` defaults cleanly to Frosted
+        fs::write(&cfg, r#"{"locked":false,"pin_mode":"top"}"#).unwrap();
+        let mut st = AppState::load_or_migrate(&cfg, &legacy);
+        assert_eq!(st.glass_style, GlassStyle::Frosted);
+
+        st.glass_style = st.glass_style.toggle();
+        assert_eq!(st.glass_style, GlassStyle::MuelleGlass);
+        st.save_atomic(&cfg).unwrap();
+
+        let reloaded = AppState::load_or_migrate(&cfg, &legacy);
+        assert_eq!(reloaded.glass_style, GlassStyle::MuelleGlass);
+        assert_eq!(reloaded.glass_style.toggle(), GlassStyle::Frosted);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

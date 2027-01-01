@@ -19,7 +19,7 @@ pub fn widget_window_size(kind: WidgetKind) -> (i32, i32) {
         WidgetKind::Spotify => (336, 268),
         WidgetKind::Iphone => (348, 376),
         WidgetKind::Focus => (320, 326),
-        WidgetKind::Controls => (320, 274),
+        WidgetKind::Controls => (320, 336),
         WidgetKind::System => (320, 254),
     };
     (sw + HUB_GUTTER * 2, sh + HUB_GUTTER * 2)

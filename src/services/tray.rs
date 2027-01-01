@@ -3,6 +3,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, Copy)]
 pub enum TrayEvent {
     ToggleMenu,
+    ToggleGlassStyle,
     TogglePin,
     ToggleLock,
     ResetPosition,
@@ -58,6 +59,7 @@ mod linux_impl {
             let children = vec![
                 make_item(1, "Open / Collapse Assistive Ball"),
                 make_sep(2),
+                make_item(10, "Toggle Muelle Glass Effect"),
                 make_item(3, "Toggle Float on Top / Desktop"),
                 make_item(4, "Toggle Lock Ball Position"),
                 make_item(5, "Reset Position (Top-Right)"),
@@ -75,6 +77,7 @@ mod linux_impl {
             }
             let ev = match id {
                 1 => Some(TrayEvent::ToggleMenu),
+                10 => Some(TrayEvent::ToggleGlassStyle),
                 3 => Some(TrayEvent::TogglePin),
                 4 => Some(TrayEvent::ToggleLock),
                 5 => Some(TrayEvent::ResetPosition),
@@ -248,6 +251,7 @@ mod win_impl {
                 if let Ok(menu) = CreatePopupMenu() {
                     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open / Collapse Assistive Ball"));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(menu, MF_STRING, 10, w!("Toggle Muelle Glass Effect"));
                     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Toggle Float on Top / Desktop"));
                     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Toggle Lock Ball Position"));
                     let _ = AppendMenuW(menu, MF_STRING, 5, w!("Reset Position (Top-Right)"));
@@ -273,6 +277,7 @@ mod win_impl {
 
                     let selected = match cmd.0 {
                         1 => Some(TrayEvent::ToggleMenu),
+                        10 => Some(TrayEvent::ToggleGlassStyle),
                         3 => Some(TrayEvent::TogglePin),
                         4 => Some(TrayEvent::ToggleLock),
                         5 => Some(TrayEvent::ResetPosition),

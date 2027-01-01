@@ -1,6 +1,7 @@
 use crate::render::glass::{
-    draw_glass_slab_rim, fill_rounded_rect, rounded_rect_path,
+    draw_glass_slab_rim, fill_rounded_rect, glass_style, rounded_rect_path, MUELLE_LENS_COATING,
 };
+use crate::state::GlassStyle;
 use crate::wallpaper::WallpaperCache;
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -116,7 +117,41 @@ pub fn gnome_animations_enabled() -> bool {
     }
 }
 
-/// Pre-bake the frosted white blurred wallpaper backdrop across the stage ONCE per transition.
+/// Sample a piecewise-linear RGBA gradient at normalized `t in [0, 1]`.
+fn sample_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    for w in stops.windows(2) {
+        let (p0, c0) = w[0];
+        let (p1, c1) = w[1];
+        if t <= p1 {
+            let f = if (p1 - p0).abs() < 1e-5 {
+                0.0
+            } else {
+                ((t - p0) / (p1 - p0)).clamp(0.0, 1.0)
+            };
+            return [
+                (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * f).round() as u8,
+                (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * f).round() as u8,
+                (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * f).round() as u8,
+                (c0[3] as f32 + (c1[3] as f32 - c0[3] as f32) * f).round() as u8,
+            ];
+        }
+    }
+    stops.last().map(|s| s.1).unwrap_or([0, 0, 0, 0])
+}
+
+#[inline]
+fn over_rgb(dst: [u8; 3], src: [u8; 4]) -> [u8; 3] {
+    let sa = src[3] as u32;
+    let inv = 255 - sa;
+    [
+        ((src[0] as u32 * sa + dst[0] as u32 * inv + 127) / 255).min(255) as u8,
+        ((src[1] as u32 * sa + dst[1] as u32 * inv + 127) / 255).min(255) as u8,
+        ((src[2] as u32 * sa + dst[2] as u32 * inv + 127) / 255).min(255) as u8,
+    ]
+}
+
+/// Pre-bake the active theme's blurred wallpaper backdrop across the stage ONCE per transition.
 fn prebake_stage_backdrop(
     wp: &WallpaperCache,
     stage_w: u32,
@@ -130,32 +165,60 @@ fn prebake_stage_backdrop(
     let h = stage_h as usize;
     let mut out = vec![0u8; w * h * 4];
     let inv_h = 1.0 / grad_h.max(1.0);
+    let is_muelle = glass_style() == GlassStyle::MuelleGlass;
 
     for py in 0..h {
         let fy = py as f32;
         let gy = ((fy - grad_top_y) * inv_h).clamp(0.0, 1.0);
-        let gr = 255.0 - 9.0 * gy;
-        let gg = 255.0 - 6.0 * gy;
-        let gb = 255.0 - 2.0 * gy;
-        let ga = (214.0 - 8.0 * gy).round() as u32;
-        let inv_a = 255 - ga;
-        let g_r = (gr as u32 * ga + 127) / 255;
-        let g_g = (gg as u32 * ga + 127) / 255;
-        let g_b = (gb as u32 * ga + 127) / 255;
-
         let row_off = py * w * 4;
-        for px in 0..w {
-            let rgb = wp
-                .sample_core(stage_rel_x + px as f32, stage_rel_y + fy)
-                .unwrap_or([236, 240, 246]);
-            let r = (g_r + (rgb[0] as u32 * inv_a + 127) / 255).min(255) as u8;
-            let g = (g_g + (rgb[1] as u32 * inv_a + 127) / 255).min(255) as u8;
-            let b = (g_b + (rgb[2] as u32 * inv_a + 127) / 255).min(255) as u8;
-            let idx = row_off + px * 4;
-            out[idx] = r;
-            out[idx + 1] = g;
-            out[idx + 2] = b;
-            out[idx + 3] = 255;
+
+        if is_muelle {
+            let coat = sample_stops(&MUELLE_LENS_COATING, gy);
+            let sheen_a = if gy < 0.15 {
+                ((1.0 - gy / 0.15) * 68.0).round() as u8
+            } else {
+                0
+            };
+            for px in 0..w {
+                let rgb = wp
+                    .sample_core(stage_rel_x + px as f32, stage_rel_y + fy)
+                    .unwrap_or([236, 240, 246]);
+                let c1 = over_rgb(rgb, [246, 250, 255, 128]);
+                let c2 = over_rgb(c1, coat);
+                let c3 = if sheen_a > 0 {
+                    over_rgb(c2, [255, 255, 255, sheen_a])
+                } else {
+                    c2
+                };
+                let idx = row_off + px * 4;
+                out[idx] = c3[0];
+                out[idx + 1] = c3[1];
+                out[idx + 2] = c3[2];
+                out[idx + 3] = 255;
+            }
+        } else {
+            let gr = 255.0 - 9.0 * gy;
+            let gg = 255.0 - 6.0 * gy;
+            let gb = 255.0 - 2.0 * gy;
+            let ga = (214.0 - 8.0 * gy).round() as u32;
+            let inv_a = 255 - ga;
+            let g_r = (gr as u32 * ga + 127) / 255;
+            let g_g = (gg as u32 * ga + 127) / 255;
+            let g_b = (gb as u32 * ga + 127) / 255;
+
+            for px in 0..w {
+                let rgb = wp
+                    .sample_core(stage_rel_x + px as f32, stage_rel_y + fy)
+                    .unwrap_or([236, 240, 246]);
+                let r = (g_r + (rgb[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                let g = (g_g + (rgb[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                let b = (g_b + (rgb[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                let idx = row_off + px * 4;
+                out[idx] = r;
+                out[idx + 1] = g;
+                out[idx + 2] = b;
+                out[idx + 3] = 255;
+            }
         }
     }
     out

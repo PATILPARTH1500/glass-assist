@@ -1,6 +1,6 @@
 # Glass Assist
 
-A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive Ball** for **Linux** (GNOME / Zorin OS / X11 & XWayland) and **Windows 10/11** featuring a clean **frosted white blur** theme, **60fps VSync spring-morph transitions**, **~22 MB RAM**, and **0.0% idle CPU**.
+A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive Ball** for **Linux** (GNOME / Zorin OS / X11 & XWayland) and **Windows 10/11** featuring a clean **frosted white blur** theme plus an optional **Muelle Glass** crystal effect (inspired by [crafter-station/Muelle](https://github.com/crafter-station/Muelle)), **60fps VSync spring-morph transitions**, **~22 MB RAM**, and **0.0% idle CPU**.
 
 ![Glass Assist Preview](assets/preview.png)
 
@@ -15,7 +15,7 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
      - **Linux:** Native Apple **ANCS** over Bluetooth LE via BlueZ 5.x (no iOS app or `sudo` needed).
      - **Windows:** Mirrors iPhone alerts via **Microsoft Phone Link** & Windows Notification Center (`UserNotificationListener`).
   4. **Focus Timer** — Zero-drift `25m / 50m / 60m` countdown timer that automatically credits completed study sessions to your daily `Study Session` goal.
-  5. **Controls** — Precision draggable volume slider (`0–100%`, plus `150%` over-amplification on GNOME), scroll-wheel `±2%` fine control, Mute toggle, interactive Screenshot (XDG Portal on Linux / Snipping Tool `ms-screenclip:` on Windows), Lock Screen, Float on Top / Desktop toggle, and Lock Ball drag toggle.
+  5. **Controls** — Precision draggable volume slider (`0–100%`, plus `150%` over-amplification on GNOME), scroll-wheel `±2%` fine control, Mute toggle, interactive Screenshot (XDG Portal on Linux / Snipping Tool `ms-screenclip:` on Windows), Lock Screen, Float on Top / Desktop toggle, Lock Ball drag toggle, and an optional **Glass Effect** switcher (**Frosted White** vs **Muelle Glass**).
   6. **System** — Lightweight live CPU %, RAM usage, battery %, and uptime (`/proc` on Linux, Win32 APIs on Windows).
 - **Automatic Over-The-Air Updates** — Every push to `main` publishes a rolling [`latest`](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest) release; installed apps automatically check, download, swap, and relaunch in the background (or on demand via tray → **Check for Updates**).
 - **Native System Tray** — `StatusNotifierItem` + `dbusmenu` on Linux, native `Shell_NotifyIconW` tray menu on Windows (including Start on Login / Start with Windows and Check for Updates).

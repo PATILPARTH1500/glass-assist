@@ -1,10 +1,15 @@
 use crate::render::glass::{
-    blend_pixel_premul, circle_path, draw_arc, fill_circle, is_shell_enabled, stroke_circle, Hitbox,
+    blend_pixel_premul, circle_path, draw_arc, fill_circle, glass_style, is_shell_enabled,
+    stroke_circle, Hitbox, MUELLE_LENS_BEVEL, MUELLE_LENS_COATING, MUELLE_RIM_STOPS,
 };
+use crate::state::GlassStyle;
 use crate::wallpaper::WallpaperCache;
 use crate::x11_window::{BALL_D, BALL_GUTTER, BALL_WIN_H, BALL_WIN_W};
 use std::f32::consts::PI;
-use tiny_skia::{FillRule, Mask, Pixmap, Transform};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Pixmap, Point, SpreadMode, Stroke,
+    Transform,
+};
 
 pub struct BallRenderInput {
     pub daily_done: usize,
@@ -72,8 +77,58 @@ pub fn render_ball(wp: &WallpaperCache, input: &BallRenderInput) -> (Pixmap, Vec
             }
         }
 
-        // 3. Clean frosted white matte fill
-        fill_circle(&mut pm, cx, cy, r, [255, 255, 255, if input.hover { 226 } else { 206 }]);
+        // 3. Active theme fill (Frosted White matte OR Muelle crystal LiquidGlass)
+        if glass_style() == GlassStyle::MuelleGlass {
+            fill_circle(
+                &mut pm,
+                cx,
+                cy,
+                r,
+                [246, 250, 255, if input.hover { 132 } else { 112 }],
+            );
+            if let Some(sphere) = circle_path(cx, cy, r) {
+                if let Some(coating) = LinearGradient::new(
+                    Point::from_xy(cx, cy - r),
+                    Point::from_xy(cx, cy + r),
+                    MUELLE_LENS_COATING
+                        .iter()
+                        .map(|&(pos, c)| {
+                            GradientStop::new(pos, Color::from_rgba8(c[0], c[1], c[2], c[3]))
+                        })
+                        .collect(),
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = coating;
+                    paint.anti_alias = true;
+                    pm.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+                if let Some(sheen) = LinearGradient::new(
+                    Point::from_xy(cx, cy - r),
+                    Point::from_xy(cx, cy - r * 0.45),
+                    vec![
+                        GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 84)),
+                        GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = sheen;
+                    paint.anti_alias = true;
+                    pm.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        } else {
+            fill_circle(
+                &mut pm,
+                cx,
+                cy,
+                r,
+                [255, 255, 255, if input.hover { 226 } else { 206 }],
+            );
+        }
     }
 
     // 4. Clean iPhone AssistiveTouch concentric rings + crisp white center button
@@ -102,9 +157,58 @@ pub fn render_ball(wp: &WallpaperCache, input: &BallRenderInput) -> (Pixmap, Vec
     }
 
     if draw_shell {
-        // Crisp subtle white inner + slate outer hairline border
-        stroke_circle(&mut pm, cx, cy, r - 1.1, 1.0, [255, 255, 255, 235]);
-        stroke_circle(&mut pm, cx, cy, r - 0.3, 1.0, [15, 23, 42, if input.hover { 56 } else { 38 }]);
+        if glass_style() == GlassStyle::MuelleGlass {
+            // Muelle inner refractive bevel + diagonal specular rim
+            if let Some(bevel_circle) = circle_path(cx, cy, (r - 2.0).max(1.0)) {
+                if let Some(bevel_grad) = LinearGradient::new(
+                    Point::from_xy(cx, cy - r),
+                    Point::from_xy(cx, cy + r),
+                    MUELLE_LENS_BEVEL
+                        .iter()
+                        .map(|&(pos, c)| {
+                            GradientStop::new(pos, Color::from_rgba8(c[0], c[1], c[2], c[3]))
+                        })
+                        .collect(),
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = bevel_grad;
+                    paint.anti_alias = true;
+                    let stroke = Stroke {
+                        width: 1.75,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(&bevel_circle, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+            if let Some(rim_circle) = circle_path(cx, cy, (r - 0.65).max(1.0)) {
+                if let Some(rim_grad) = LinearGradient::new(
+                    Point::from_xy(cx - r, cy - r),
+                    Point::from_xy(cx + r, cy + r),
+                    MUELLE_RIM_STOPS
+                        .iter()
+                        .map(|&(pos, a)| GradientStop::new(pos, Color::from_rgba8(255, 255, 255, a)))
+                        .collect(),
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = rim_grad;
+                    paint.anti_alias = true;
+                    let stroke = Stroke {
+                        width: 1.25,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(&rim_circle, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+            stroke_circle(&mut pm, cx, cy, r - 0.25, 0.8, [15, 23, 42, if input.hover { 50 } else { 32 }]);
+        } else {
+            // Crisp subtle white inner + slate outer hairline border
+            stroke_circle(&mut pm, cx, cy, r - 1.1, 1.0, [255, 255, 255, 235]);
+            stroke_circle(&mut pm, cx, cy, r - 0.3, 1.0, [15, 23, 42, if input.hover { 56 } else { 38 }]);
+        }
     }
 
     // Subtle coral unread dot (top-right edge) for iPhone 11 notifications

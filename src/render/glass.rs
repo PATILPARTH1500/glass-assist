@@ -1,14 +1,57 @@
+use crate::state::GlassStyle;
 use crate::wallpaper::WallpaperCache;
 use fontdue::{Font, FontSettings};
 use std::cell::Cell;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
     PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform,
 };
+
+static ACTIVE_GLASS_STYLE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_glass_style(style: GlassStyle) {
+    let val = match style {
+        GlassStyle::Frosted => 0,
+        GlassStyle::MuelleGlass => 1,
+    };
+    ACTIVE_GLASS_STYLE.store(val, Ordering::Relaxed);
+}
+
+pub fn glass_style() -> GlassStyle {
+    if ACTIVE_GLASS_STYLE.load(Ordering::Relaxed) == 1 {
+        GlassStyle::MuelleGlass
+    } else {
+        GlassStyle::Frosted
+    }
+}
+
+/// Muelle-inspired curved-glass optical coating stops (tight upper meniscus catchlight,
+/// crystal-clear quiet centre, subtle lower curvature depth, opposing bottom reflection).
+pub const MUELLE_LENS_COATING: [(f32, [u8; 4]); 6] = [
+    (0.00, [255, 255, 255, 114]),
+    (0.14, [255, 255, 255, 28]),
+    (0.42, [255, 255, 255, 0]),
+    (0.76, [16, 24, 38, 20]),
+    (0.92, [255, 255, 255, 32]),
+    (1.00, [255, 255, 255, 92]),
+];
+
+/// Muelle-inspired inner refractive bevel stops drawn just inside the outer specular rim.
+pub const MUELLE_LENS_BEVEL: [(f32, [u8; 4]); 5] = [
+    (0.00, [255, 255, 255, 128]),
+    (0.28, [255, 255, 255, 18]),
+    (0.55, [0, 0, 0, 0]),
+    (0.80, [12, 20, 34, 28]),
+    (1.00, [255, 255, 255, 92]),
+];
+
+/// Muelle-inspired diagonal specular rim alpha stops (bright opposing corners).
+pub const MUELLE_RIM_STOPS: [(f32, u8); 4] = [(0.00, 255), (0.35, 76), (0.65, 28), (1.00, 238)];
 
 thread_local! {
     static DRAW_SHELL: Cell<bool> = const { Cell::new(true) };
@@ -711,30 +754,163 @@ pub fn draw_glass_slab(
         }
     }
 
-    // Clean translucent white matte frosted overlay (subtle cool tint, crisp readability)
-    if let Some(shader) = LinearGradient::new(
-        Point::from_xy(x, y),
-        Point::from_xy(x, y + h),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 214)),
-            GradientStop::new(1.0, Color::from_rgba8(246, 249, 253, 206)),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+    if glass_style() == GlassStyle::MuelleGlass {
+        // Muelle LiquidGlass (Light): crystal-clear translucent wash over live blurred wallpaper
+        let mut tint_paint = Paint::default();
+        tint_paint.set_color_rgba8(246, 250, 255, 128);
+        tint_paint.anti_alias = true;
+        pixmap.fill_path(&path, &tint_paint, FillRule::Winding, Transform::identity(), Some(&mask));
+
+        // Curved-glass optical lens coating (meniscus catchlight + clear center + bottom reflection)
+        if let Some(coating) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            MUELLE_LENS_COATING
+                .iter()
+                .map(|&(pos, c)| GradientStop::new(pos, Color::from_rgba8(c[0], c[1], c[2], c[3])))
+                .collect(),
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint::default();
+            paint.shader = coating;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
+
+        // Tight upper sheen catchlight (0.0 -> 0.14 falloff)
+        if let Some(sheen) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h * 0.15),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 68)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint::default();
+            paint.shader = sheen;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
+
+        // Subtle diagonal glass glint (inspired by Muelle's shimmer band, zero CPU cost)
+        if let Some(glint) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w, y + h),
+            vec![
+                GradientStop::new(0.00, Color::from_rgba8(255, 255, 255, 0)),
+                GradientStop::new(0.32, Color::from_rgba8(255, 255, 255, 0)),
+                GradientStop::new(0.46, Color::from_rgba8(255, 255, 255, 26)),
+                GradientStop::new(0.60, Color::from_rgba8(255, 255, 255, 0)),
+                GradientStop::new(1.00, Color::from_rgba8(255, 255, 255, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint::default();
+            paint.shader = glint;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
+    } else {
+        // Clean translucent white matte frosted overlay (subtle cool tint, crisp readability)
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 214)),
+                GradientStop::new(1.0, Color::from_rgba8(246, 249, 253, 206)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint::default();
+            paint.shader = shader;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
     }
 
     Some(mask)
 }
 
-/// Finish a clean frosted white slab with a crisp subtle hairline border.
+/// Finish a slab with its active style's border (Frosted hairline or Muelle refractive bevel + specular rim).
 pub fn draw_glass_slab_rim(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
     if !is_shell_enabled() {
         return;
     }
+    if glass_style() == GlassStyle::MuelleGlass {
+        // 1. Inner refractive bevel (gives rounded glass edges physical thickness)
+        let bevel_inset = 2.0;
+        if let Some(bevel_path) = rounded_rect_path(
+            x + bevel_inset,
+            y + bevel_inset,
+            (w - bevel_inset * 2.0).max(2.0),
+            (h - bevel_inset * 2.0).max(2.0),
+            (r - bevel_inset).max(1.0),
+        ) {
+            if let Some(bevel_grad) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x, y + h),
+                MUELLE_LENS_BEVEL
+                    .iter()
+                    .map(|&(pos, c)| GradientStop::new(pos, Color::from_rgba8(c[0], c[1], c[2], c[3])))
+                    .collect(),
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut paint = Paint::default();
+                paint.shader = bevel_grad;
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: 1.8,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&bevel_path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+
+        // 2. Diagonal specular outer rim (bright top-left & bottom-right corners)
+        if let Some(rim_path) = rounded_rect_path(
+            x + 0.65,
+            y + 0.65,
+            (w - 1.3).max(2.0),
+            (h - 1.3).max(2.0),
+            (r - 0.65).max(1.0),
+        ) {
+            if let Some(rim_grad) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x + w, y + h),
+                MUELLE_RIM_STOPS
+                    .iter()
+                    .map(|&(pos, a)| GradientStop::new(pos, Color::from_rgba8(255, 255, 255, a)))
+                    .collect(),
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut paint = Paint::default();
+                paint.shader = rim_grad;
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: 1.25,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&rim_path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+
+        // 3. Crisp subtle outer edge hairline for light wallpapers
+        stroke_rounded_rect(
+            pixmap,
+            x + 0.35,
+            y + 0.35,
+            w - 0.7,
+            h - 0.7,
+            r,
+            0.8,
+            [15, 23, 42, 30],
+        );
+        return;
+    }
+
     stroke_rounded_rect(
         pixmap,
         x + 1.0,
@@ -812,5 +988,30 @@ mod tests {
         fe.draw_text(&mut pm, "नमस्ते", 8.0, 20.0, 16.0, false, false, [255, 255, 255, 255]);
         let lit_pixels = pm.data().chunks_exact(4).filter(|p| p[3] > 20).count();
         assert!(lit_pixels > 20, "expected rendered Devanagari pixels, got {lit_pixels}");
+    }
+
+    #[test]
+    fn test_muelle_glass_renders_distinct_translucent_slab_and_rim() {
+        let wp = WallpaperCache::empty(1920, 1080);
+
+        set_glass_style(GlassStyle::Frosted);
+        let mut pm_frosted = Pixmap::new(220, 180).unwrap();
+        draw_glass_slab(&mut pm_frosted, 20.0, 20.0, 180.0, 140.0, 24.0, &wp, 0.0, 0.0, None);
+        draw_glass_slab_rim(&mut pm_frosted, 20.0, 20.0, 180.0, 140.0, 24.0);
+
+        set_glass_style(GlassStyle::MuelleGlass);
+        let mut pm_muelle = Pixmap::new(220, 180).unwrap();
+        draw_glass_slab(&mut pm_muelle, 20.0, 20.0, 180.0, 140.0, 24.0, &wp, 0.0, 0.0, None);
+        draw_glass_slab_rim(&mut pm_muelle, 20.0, 20.0, 180.0, 140.0, 24.0);
+
+        // Restore default so parallel tests see clean state
+        set_glass_style(GlassStyle::Frosted);
+
+        assert!(pm_muelle.pixel(110, 90).unwrap().alpha() > 200);
+        assert_ne!(
+            pm_frosted.data(),
+            pm_muelle.data(),
+            "Muelle Glass and Frosted White must render distinct visual surfaces"
+        );
     }
 }

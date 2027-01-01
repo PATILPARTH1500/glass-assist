@@ -5,7 +5,7 @@ use glass_assist::render::anim::{
     FRAME_INTERVAL,
 };
 use glass_assist::render::ball::{render_ball, BallRenderInput};
-use glass_assist::render::glass::{render_without_shell, FontEngine, Hitbox};
+use glass_assist::render::glass::{render_without_shell, set_glass_style, FontEngine, Hitbox};
 use glass_assist::render::menu::{render_menu, MenuRenderInput, MENU_WIN_H, MENU_WIN_W};
 use glass_assist::render::widgets::checklist::{
     render_checklist, ChecklistEditField, ChecklistEditState,
@@ -25,8 +25,8 @@ use glass_assist::services::mpris::{run_mpris_loop, MediaCommand, MediaSnapshot}
 use glass_assist::services::tray::{run_tray_service, TrayEvent};
 use glass_assist::services::updater::{cleanup_old_binary, run_updater_loop};
 use glass_assist::state::{
-    default_config_path, default_legacy_path, today_key, AppState, FocusTimerState, PinMode,
-    WidgetKind, WindowPos,
+    default_config_path, default_legacy_path, today_key, AppState, FocusTimerState, GlassStyle,
+    PinMode, WidgetKind, WindowPos,
 };
 use glass_assist::wallpaper::WallpaperCache;
 use glass_assist::x11_window::{
@@ -332,6 +332,7 @@ fn main() {
     let config_path = default_config_path();
     let legacy_path = default_legacy_path();
     let mut state = AppState::load_or_migrate(&config_path, &legacy_path);
+    set_glass_style(state.glass_style);
     let animations_enabled = gnome_animations_enabled();
 
     let mut x11 = match X11Manager::connect() {
@@ -961,6 +962,12 @@ fn main() {
                         &wp,
                     );
                 }
+                BgEvent::Tray(TrayEvent::ToggleGlassStyle) => {
+                    state.glass_style = state.glass_style.toggle();
+                    set_glass_style(state.glass_style);
+                    let _ = state.save_atomic(&config_path);
+                    mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                }
                 BgEvent::Tray(TrayEvent::TogglePin) => {
                     state.pin_mode = if state.pin_mode == PinMode::Top {
                         PinMode::Desktop
@@ -1519,7 +1526,18 @@ fn render_widget_kind(
             fonts, wp, focus_timer, state.today().study, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
         ),
         WidgetKind::Controls => render_controls(
-            fonts, wp, sys_snap, state.pin_mode, state.locked, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
+            fonts,
+            wp,
+            sys_snap,
+            state.pin_mode,
+            state.locked,
+            state.glass_style,
+            is_popout,
+            hover_id,
+            pressed_id,
+            pointer,
+            win_rel_x,
+            win_rel_y,
         ),
         WidgetKind::System => render_system(
             fonts, wp, sys_snap, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
@@ -1756,6 +1774,22 @@ fn handle_action<F>(
         }
         "ctrl_screenshot" => {
             let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::ScreenshotPortal));
+        }
+        "glass_style_frosted" => {
+            if state.glass_style != GlassStyle::Frosted {
+                state.glass_style = GlassStyle::Frosted;
+                set_glass_style(state.glass_style);
+                let _ = state.save_atomic(config_path);
+                mark_all_dirty(dirty, hub_win, popouts);
+            }
+        }
+        "glass_style_muelle" => {
+            if state.glass_style != GlassStyle::MuelleGlass {
+                state.glass_style = GlassStyle::MuelleGlass;
+                set_glass_style(state.glass_style);
+                let _ = state.save_atomic(config_path);
+                mark_all_dirty(dirty, hub_win, popouts);
+            }
         }
         "ctrl_lock_screen" => {
             let _ = bg_cmd_tx.send(BgCommand::Control(ControlAction::LockScreen));

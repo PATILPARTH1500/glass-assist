@@ -4,7 +4,7 @@ use crate::render::glass::{
 };
 use crate::render::widgets::{draw_widget_header, widget_window_size};
 use crate::services::controls::SystemSnapshot;
-use crate::state::{PinMode, WidgetKind};
+use crate::state::{GlassStyle, PinMode, WidgetKind};
 use crate::wallpaper::WallpaperCache;
 use crate::x11_window::HUB_GUTTER;
 use tiny_skia::Pixmap;
@@ -26,6 +26,7 @@ pub fn render_controls(
     sys: &SystemSnapshot,
     pin_mode: PinMode,
     locked: bool,
+    glass_style: GlassStyle,
     is_popout: bool,
     hover_id: Option<&str>,
     pressed_id: Option<&str>,
@@ -268,6 +269,95 @@ pub fn render_controls(
         hitboxes.push(Hitbox::new(*id, tx, ty, tile_w, tile_h));
     }
 
+    // Optional Appearance / Muelle Glass selector card
+    let style_y = grid_y + 2.0 * (tile_h + gap);
+    let style_h = 52.0;
+    fill_rounded_rect(&mut pm, cx, style_y, cw, style_h, 15.0, [255, 255, 255, 190]);
+    stroke_rounded_rect(&mut pm, cx, style_y, cw, style_h, 15.0, 1.0, [15, 23, 42, 26]);
+    fonts.draw_text_opts(
+        &mut pm,
+        "Glass Effect",
+        cx + 12.0,
+        style_y + 15.0,
+        10.5,
+        true,
+        false,
+        [71, 85, 105, 224],
+        false,
+        false,
+        true,
+        false,
+        false,
+    );
+
+    let seg_y = style_y + 24.0;
+    let seg_h = 22.0;
+    let seg_gap = 6.0;
+    let seg_w = (cw - 24.0 - seg_gap) * 0.5;
+    for (idx, (id, lbl, target_style)) in [
+        ("glass_style_frosted", "Frosted White", GlassStyle::Frosted),
+        ("glass_style_muelle", "Muelle Glass", GlassStyle::MuelleGlass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sx_seg = cx + 12.0 + idx as f32 * (seg_w + seg_gap);
+        let active = glass_style == *target_style;
+        let hover = hover_id == Some(*id);
+        let pressed = pressed_id == Some(*id);
+        fill_rounded_rect(
+            &mut pm,
+            sx_seg,
+            seg_y,
+            seg_w,
+            seg_h,
+            11.0,
+            if active {
+                [2, 132, 199, 238]
+            } else if pressed {
+                [15, 23, 42, 34]
+            } else if hover {
+                [15, 23, 42, 18]
+            } else {
+                [255, 255, 255, 224]
+            },
+        );
+        stroke_rounded_rect(
+            &mut pm,
+            sx_seg,
+            seg_y,
+            seg_w,
+            seg_h,
+            11.0,
+            1.0,
+            if active {
+                [2, 132, 199, 255]
+            } else {
+                [15, 23, 42, if hover { 46 } else { 28 }]
+            },
+        );
+        fonts.draw_text_opts(
+            &mut pm,
+            lbl,
+            sx_seg + seg_w * 0.5,
+            seg_y + seg_h * 0.5,
+            10.5,
+            true,
+            false,
+            if active {
+                [255, 255, 255, 255]
+            } else {
+                [15, 23, 42, 238]
+            },
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        hitboxes.push(Hitbox::new(*id, sx_seg, seg_y, seg_w, seg_h));
+    }
+
     draw_glass_slab_rim(&mut pm, sx, sy, sw, sh, 26.0);
     (pm, hitboxes)
 }
@@ -292,6 +382,7 @@ mod tests {
             &sys,
             PinMode::Top,
             false,
+            GlassStyle::Frosted,
             false,
             None,
             None,
@@ -304,5 +395,7 @@ mod tests {
             .find(|h| h.id == "ctrl_vol_slider")
             .expect("interactive volume slider hitbox missing");
         assert!(slider.w > 200.0 && slider.h >= 24.0);
+        assert!(hits.iter().any(|h| h.id == "glass_style_frosted"));
+        assert!(hits.iter().any(|h| h.id == "glass_style_muelle"));
     }
 }
