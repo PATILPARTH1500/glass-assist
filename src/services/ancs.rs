@@ -1,10 +1,14 @@
 use chrono::Local;
+#[cfg(target_os = "linux")]
 use futures_util::StreamExt;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
 use zbus::fdo::PropertiesProxy;
+#[cfg(target_os = "linux")]
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+#[cfg(target_os = "linux")]
 use zbus::{interface, Connection, Proxy};
 
 pub const ANCS_SERVICE_UUID: &str = "7905f431-b5ce-4e99-a40f-4b1e122d00d0";
@@ -196,8 +200,10 @@ pub fn friendly_ios_app_name(bundle_id: &str) -> String {
 }
 
 /// D-Bus `org.bluez.LEAdvertisement1` object advertising ANCS solicitation so paired iPhone 11 auto-connects.
+#[cfg(target_os = "linux")]
 struct AncsAdvertisement;
 
+#[cfg(target_os = "linux")]
 #[interface(name = "org.bluez.LEAdvertisement1")]
 impl AncsAdvertisement {
     fn release(&self) {}
@@ -218,6 +224,7 @@ impl AncsAdvertisement {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct AncsDevicePaths {
     device_name: String,
     notif_src: String,
@@ -225,8 +232,10 @@ struct AncsDevicePaths {
     data_src: String,
 }
 
+#[cfg(target_os = "linux")]
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
+#[cfg(target_os = "linux")]
 pub async fn run_ancs_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<AncsCommand>,
     on_update: impl Fn(AncsSnapshot) + Send + Sync + 'static,
@@ -293,6 +302,7 @@ pub async fn run_ancs_loop(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn find_advertising_adapter(conn: &Connection) -> Option<String> {
     let om = Proxy::new(conn, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
         .await
@@ -316,6 +326,7 @@ async fn find_advertising_adapter(conn: &Connection) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
 async fn register_ancs_advertisement(conn: &Connection, adv_path: &str) -> bool {
     let adapter = find_advertising_adapter(conn)
         .await
@@ -348,6 +359,7 @@ async fn register_ancs_advertisement(conn: &Connection, adv_path: &str) -> bool 
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn find_ancs_device(conn: &Connection) -> Option<AncsDevicePaths> {
     let om = Proxy::new(conn, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
         .await
@@ -424,6 +436,7 @@ async fn find_ancs_device(conn: &Connection) -> Option<AncsDevicePaths> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn extract_value_bytes(changed: &HashMap<&str, Value<'_>>) -> Option<Vec<u8>> {
     match changed.get("Value")? {
         Value::Array(arr) => {
@@ -439,6 +452,7 @@ fn extract_value_bytes(changed: &HashMap<&str, Value<'_>>) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn attach_and_listen(
     conn: &Connection,
     dev: &AncsDevicePaths,
@@ -600,6 +614,7 @@ async fn attach_and_listen(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn handle_command(
     conn: &Connection,
     ctrl_pt: Option<&str>,
@@ -626,6 +641,165 @@ async fn handle_command(
                     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
                     opts.insert("type", Value::Str("request".into()));
                     let _: Result<(), _> = cp.call("WriteValue", &(req, opts)).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub async fn run_ancs_loop(
+    mut cmd_rx: mpsc::UnboundedReceiver<AncsCommand>,
+    on_update: impl Fn(AncsSnapshot) + Send + Sync + 'static,
+) {
+    use windows::core::HSTRING;
+    use windows::UI::Notifications::Management::{
+        UserNotificationListener, UserNotificationListenerAccessStatus,
+    };
+    use windows::UI::Notifications::NotificationKinds;
+
+    let mut snap = AncsSnapshot {
+        status: AncsStatus::Advertising,
+        notifications: Vec::new(),
+    };
+    let mut seen_ids: HashMap<u32, bool> = HashMap::new(); // uid -> unread
+
+    let access = tokio::task::spawn_blocking(|| {
+        let listener = UserNotificationListener::Current().ok()?;
+        let status = listener.RequestAccessAsync().ok()?.get().ok()?;
+        Some(status == UserNotificationListenerAccessStatus::Allowed)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+
+    if access {
+        snap.status = AncsStatus::Connected {
+            device_name: "Phone Link & Windows".into(),
+        };
+    } else {
+        snap.status = AncsStatus::Disconnected("Connect Phone Link & enable notifications".into());
+    }
+    on_update(snap.clone());
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick(), if access => {
+                let polled = tokio::task::spawn_blocking(|| -> Vec<(u32, String, String, String)> {
+                    let Ok(listener) = UserNotificationListener::Current() else {
+                        return Vec::new();
+                    };
+                    let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
+                        return Vec::new();
+                    };
+                    let Ok(list) = op.get() else {
+                        return Vec::new();
+                    };
+                    let count = list.Size().unwrap_or(0);
+                    let mut out = Vec::new();
+                    let toast_generic = HSTRING::from("ToastGeneric");
+                    for i in 0..count {
+                        let Ok(n) = list.GetAt(i) else { continue };
+                        let uid = n.Id().unwrap_or(0);
+                        let app_name = n
+                            .AppInfo()
+                            .and_then(|a| a.DisplayInfo())
+                            .and_then(|d| d.DisplayName())
+                            .map(|h| h.to_string())
+                            .unwrap_or_else(|_| "Notification".into());
+                        let (mut title, mut message) = (String::new(), String::new());
+                        if let Ok(binding) = n
+                            .Notification()
+                            .and_then(|nn| nn.Visual())
+                            .and_then(|v| v.GetBinding(&toast_generic))
+                        {
+                            if let Ok(elems) = binding.GetTextElements() {
+                                let ec = elems.Size().unwrap_or(0);
+                                if ec >= 1 {
+                                    title = elems
+                                        .GetAt(0)
+                                        .and_then(|e| e.Text())
+                                        .map(|h| h.to_string())
+                                        .unwrap_or_default();
+                                }
+                                if ec >= 2 {
+                                    let mut parts = Vec::new();
+                                    for j in 1..ec {
+                                        if let Ok(t) = elems.GetAt(j).and_then(|e| e.Text()) {
+                                            let s = t.to_string();
+                                            if !s.is_empty() {
+                                                parts.push(s);
+                                            }
+                                        }
+                                    }
+                                    message = parts.join(" ");
+                                }
+                            }
+                        }
+                        if title.is_empty() && message.is_empty() {
+                            continue;
+                        }
+                        out.push((uid, app_name, title, message));
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+
+                let ts = Local::now().format("%H:%M").to_string();
+                let mut next_notifs = Vec::with_capacity(polled.len());
+                for (uid, app_name, title, message) in polled.into_iter().rev().take(24) {
+                    let unread = *seen_ids.entry(uid).or_insert(true);
+                    let existing_ts = snap
+                        .notifications
+                        .iter()
+                        .find(|n| n.uid == uid)
+                        .map(|n| n.timestamp.clone())
+                        .unwrap_or_else(|| ts.clone());
+                    next_notifs.push(PhoneNotification {
+                        uid,
+                        app_id: app_name.clone(),
+                        app_name,
+                        title,
+                        subtitle: String::new(),
+                        message,
+                        timestamp: existing_ts,
+                        unread,
+                    });
+                }
+                if next_notifs != snap.notifications {
+                    snap.notifications = next_notifs;
+                    on_update(snap.clone());
+                }
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    AncsCommand::MarkAllRead => {
+                        for n in &mut snap.notifications {
+                            n.unread = false;
+                            seen_ids.insert(n.uid, false);
+                        }
+                        on_update(snap.clone());
+                    }
+                    AncsCommand::ClearLocal => {
+                        snap.notifications.clear();
+                        on_update(snap.clone());
+                    }
+                    AncsCommand::DismissOnPhone(uid) => {
+                        snap.notifications.retain(|n| n.uid != uid);
+                        on_update(snap.clone());
+                        if access {
+                            tokio::task::spawn_blocking(move || {
+                                if let Ok(listener) = UserNotificationListener::Current() {
+                                    let _ = listener.RemoveNotification(uid);
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }

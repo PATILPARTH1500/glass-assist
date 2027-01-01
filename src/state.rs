@@ -345,13 +345,35 @@ impl FocusTimerState {
 }
 
 pub fn default_config_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".config/glass-assist/state.json")
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("APPDATA")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(base).join("glass-assist").join("state.json")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        PathBuf::from(home).join(".config/glass-assist/state.json")
+    }
 }
 
 pub fn default_legacy_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".config/daily-glass-widget/state.json")
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("APPDATA")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(base)
+            .join("daily-glass-widget")
+            .join("state.json")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        PathBuf::from(home).join(".config/daily-glass-widget/state.json")
+    }
 }
 
 pub fn today_key() -> String {

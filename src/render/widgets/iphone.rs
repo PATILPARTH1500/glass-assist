@@ -73,15 +73,28 @@ pub fn render_iphone(
                 [71, 85, 105, 220], true, false, true, false, false,
             );
         } else {
+            #[cfg(target_os = "windows")]
+            let (setup_title, steps) = (
+                "Connect iPhone via Phone Link",
+                [
+                    "1. Open Microsoft Phone Link & pair iPhone",
+                    "2. Enable Notifications in Phone Link settings",
+                    "3. Allow app notifications in Windows Settings",
+                ],
+            );
+            #[cfg(not(target_os = "windows"))]
+            let (setup_title, steps) = (
+                "Pair iPhone 11 via Bluetooth",
+                [
+                    "1. Pair iPhone 11 in Zorin Bluetooth Settings",
+                    "2. On iPhone: Settings > Bluetooth > PARTH (i)",
+                    "3. Enable Share System Notifications",
+                ],
+            );
             fonts.draw_text_opts(
-                &mut pm, "Pair iPhone 11 via Bluetooth", mid_x, body_y + 76.0, 13.0, true, false,
+                &mut pm, setup_title, mid_x, body_y + 76.0, 13.0, true, false,
                 [15, 23, 42, 246], true, false, true, false, false,
             );
-            let steps = [
-                "1. Pair iPhone 11 in Zorin Bluetooth Settings",
-                "2. On iPhone: Settings > Bluetooth > PARTH (i)",
-                "3. Enable Share System Notifications",
-            ];
             let card_y = body_y + 96.0;
             fill_rounded_rect(&mut pm, cx, card_y, cw, 82.0, 14.0, [255, 255, 255, 185]);
             stroke_rounded_rect(&mut pm, cx, card_y, cw, 82.0, 14.0, 1.0, [15, 23, 42, 24]);

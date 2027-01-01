@@ -2,6 +2,7 @@ use crate::render::glass::{
     draw_glass_slab_rim, fill_rounded_rect, rounded_rect_path,
 };
 use crate::wallpaper::WallpaperCache;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tiny_skia::{FillRule, Mask, Pixmap, Transform};
@@ -83,16 +84,36 @@ pub fn advance_frame_deadline(prev: Instant, now: Instant) -> Instant {
 }
 
 pub fn gnome_animations_enabled() -> bool {
-    let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
-    else {
-        return true;
-    };
-    if !out.status.success() {
-        return true;
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+        else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        String::from_utf8_lossy(&out.stdout).trim() != "false"
     }
-    String::from_utf8_lossy(&out.stdout).trim() != "false"
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut enabled = BOOL(1);
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut enabled as *mut BOOL as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        enabled.as_bool()
+    }
 }
 
 /// Pre-bake the frosted white blurred wallpaper backdrop across the stage ONCE per transition.

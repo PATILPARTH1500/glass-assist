@@ -1,6 +1,7 @@
 use image::imageops::FilterType;
 use image::{ImageBuffer, Rgb};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
@@ -86,6 +87,7 @@ impl WallpaperCache {
         };
         let mut cache = Self::from_rgb_image(&raw, iw, ih, mon_w, mon_h, &mode);
         drop(raw);
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::malloc_trim(0);
         }
@@ -257,6 +259,7 @@ fn enhance_rgb(buf: &mut [u8], saturation: f32, brightness: f32, contrast: f32) 
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gsettings_get(schema: &str, key: &str) -> Option<String> {
     let out = Command::new("gsettings")
         .args(["get", schema, key])
@@ -269,6 +272,7 @@ fn gsettings_get(schema: &str, key: &str) -> Option<String> {
     Some(s.trim_matches('\'').to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn get_gnome_wallpaper_path() -> Option<(PathBuf, String)> {
     let scheme = gsettings_get("org.gnome.desktop.interface", "color-scheme")
         .unwrap_or_else(|| "default".into());
@@ -288,6 +292,33 @@ fn get_gnome_wallpaper_path() -> Option<(PathBuf, String)> {
     let path = PathBuf::from(decoded);
     if path.is_file() {
         Some((path, mode))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn get_gnome_wallpaper_path() -> Option<(PathBuf, String)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut buf = [0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    if path.is_file() {
+        Some((path, "zoom".into()))
     } else {
         None
     }

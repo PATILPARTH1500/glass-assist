@@ -2,6 +2,7 @@ use crate::wallpaper::WallpaperCache;
 use fontdue::{Font, FontSettings};
 use std::cell::Cell;
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Mutex;
 use tiny_skia::{
@@ -74,6 +75,7 @@ pub struct FontEngine {
     cache: Mutex<HashMap<GlyphKey, CachedGlyph>>,
 }
 
+#[cfg(target_os = "linux")]
 fn find_fallback_ttf(charset_pat: &str) -> Option<String> {
     let out = Command::new("fc-list")
         .args([charset_pat, "file"])
@@ -103,6 +105,21 @@ fn find_fallback_ttf(charset_pat: &str) -> Option<String> {
     first_ttf
 }
 
+#[cfg(target_os = "windows")]
+fn find_fallback_ttf(_charset_pat: &str) -> Option<String> {
+    for path in [
+        r"C:\Windows\Fonts\Nirmala.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\arialuni.ttf",
+    ] {
+        if std::path::Path::new(path).is_file() {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn find_font_file(pattern: &str) -> Option<String> {
     let out = Command::new("fc-match")
         .args(["-f", "%{file}", pattern])
@@ -118,6 +135,11 @@ fn find_font_file(pattern: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+#[cfg(target_os = "windows")]
+fn find_font_file(_pattern: &str) -> Option<String> {
+    None
 }
 
 fn load_font_bytes(direct_paths: &[&str], patterns: &[&str]) -> Font {
@@ -145,6 +167,8 @@ fn load_font_bytes(direct_paths: &[&str], patterns: &[&str]) -> Font {
     for path in [
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(font) = Font::from_bytes(bytes, settings) {
@@ -161,6 +185,8 @@ impl FontEngine {
             &[
                 "/usr/share/fonts/truetype/inter-zorin-os/Inter-Medium.ttf",
                 "/usr/share/fonts/truetype/inter-zorin-os/Inter-Regular.ttf",
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
             ],
             &["Inter:style=Medium", "Inter", "Noto Sans"],
         );
@@ -168,6 +194,9 @@ impl FontEngine {
             &[
                 "/usr/share/fonts/truetype/inter-zorin-os/Inter-SemiBold.ttf",
                 "/usr/share/fonts/truetype/inter-zorin-os/Inter-Bold.ttf",
+                r"C:\Windows\Fonts\seguisb.ttf",
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\arialbd.ttf",
             ],
             &["Inter:style=SemiBold", "Inter:style=Bold", "Noto Sans:style=Bold"],
         );
@@ -175,9 +204,13 @@ impl FontEngine {
             &[
                 "/usr/share/fonts/truetype/jetbrains-mono-zorin-os/JetBrainsMono-SemiBold.ttf",
                 "/usr/share/fonts/truetype/jetbrains-mono-zorin-os/JetBrainsMono-Medium.ttf",
+                r"C:\Windows\Fonts\consolab.ttf",
+                r"C:\Windows\Fonts\consola.ttf",
+                r"C:\Windows\Fonts\lucon.ttf",
             ],
             &["JetBrains Mono:style=SemiBold", "JetBrains Mono", "DejaVu Sans Mono:style=Bold"],
         );
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::malloc_trim(0);
         }

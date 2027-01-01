@@ -1,9 +1,5 @@
-use std::collections::HashMap;
-use std::fs;
 use std::process::Command;
 use tokio::sync::mpsc;
-use zbus::zvariant::Value;
-use zbus::{Connection, Proxy};
 
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
@@ -68,20 +64,6 @@ pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     Some((pct, muted))
 }
 
-pub fn query_max_volume_pct() -> u8 {
-    let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.sound", "allow-volume-above-100-percent"])
-        .output()
-    else {
-        return 100;
-    };
-    if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
-        150
-    } else {
-        100
-    }
-}
-
 pub fn parse_proc_meminfo(content: &str) -> (f32, f32) {
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
@@ -112,22 +94,262 @@ pub fn parse_proc_stat_cpu(content: &str) -> Option<(u64, u64)> {
     Some((total, idle))
 }
 
-pub struct SystemSampler {
-    prev_cpu: Option<(u64, u64)>,
-}
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use zbus::zvariant::Value;
+    use zbus::{Connection, Proxy};
 
-impl SystemSampler {
-    pub fn new() -> Self {
-        let prev = fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_proc_stat_cpu(&s));
-        Self { prev_cpu: prev }
+    pub struct SystemSampler {
+        prev_cpu: Option<(u64, u64)>,
     }
 
-    /// Pure `/proc` and `/sys` sample — zero subprocesses, safe for the main UI thread.
-    pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool, max_vol: u8) -> SystemSnapshot {
-        let cpu_pct = if let Ok(raw) = fs::read_to_string("/proc/stat") {
-            if let Some((tot, idle)) = parse_proc_stat_cpu(&raw) {
+    impl SystemSampler {
+        pub fn new() -> Self {
+            let prev = fs::read_to_string("/proc/stat")
+                .ok()
+                .and_then(|s| parse_proc_stat_cpu(&s));
+            Self { prev_cpu: prev }
+        }
+
+        pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool, max_vol: u8) -> SystemSnapshot {
+            let cpu_pct = if let Ok(raw) = fs::read_to_string("/proc/stat") {
+                if let Some((tot, idle)) = parse_proc_stat_cpu(&raw) {
+                    let pct = if let Some((pt, pi)) = self.prev_cpu {
+                        let dt = tot.saturating_sub(pt);
+                        let di = idle.saturating_sub(pi);
+                        if dt > 0 {
+                            ((dt.saturating_sub(di)) as f32 / dt as f32 * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    self.prev_cpu = Some((tot, idle));
+                    pct
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let (ram_used_gb, ram_total_gb) = fs::read_to_string("/proc/meminfo")
+                .map(|s| parse_proc_meminfo(&s))
+                .unwrap_or((0.0, 0.0));
+
+            let battery_pct = read_battery_pct();
+            let uptime_str = read_uptime_str();
+
+            SystemSnapshot {
+                cpu_pct,
+                ram_used_gb,
+                ram_total_gb,
+                battery_pct,
+                uptime_str,
+                volume_pct: prev_vol,
+                muted: prev_muted,
+                max_volume_pct: max_vol,
+            }
+        }
+    }
+
+    fn read_battery_pct() -> Option<u8> {
+        let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("BAT") {
+                let cap_path = entry.path().join("capacity");
+                if let Ok(s) = fs::read_to_string(cap_path) {
+                    if let Ok(v) = s.trim().parse::<u8>() {
+                        return Some(v.min(100));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_uptime_str() -> String {
+        let Ok(raw) = fs::read_to_string("/proc/uptime") else {
+            return "—".into();
+        };
+        let secs = raw
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0) as u64;
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if hours > 0 {
+            format!("{hours}h {mins:02}m")
+        } else {
+            format!("{mins}m")
+        }
+    }
+
+    pub fn query_max_volume_pct() -> u8 {
+        let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.sound", "allow-volume-above-100-percent"])
+            .output()
+        else {
+            return 100;
+        };
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
+            150
+        } else {
+            100
+        }
+    }
+
+    pub fn read_volume() -> (u8, bool) {
+        if let Ok(out) = Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some(parsed) = parse_wpctl_volume(&s) {
+                    return parsed;
+                }
+            }
+        }
+        (50, false)
+    }
+
+    pub fn apply_volume_exact(pct: u8, max_pct: u8) -> (u8, bool) {
+        let clamped = pct.min(max_pct);
+        let val = format!("{:.2}", clamped as f32 / 100.0);
+        let limit = format!("{:.2}", max_pct as f32 / 100.0);
+        if clamped > 0 {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                .status();
+        }
+        let _ = Command::new("wpctl")
+            .args(["set-volume", "-l", &limit, "@DEFAULT_AUDIO_SINK@", &val])
+            .status();
+        read_volume()
+    }
+
+    pub fn toggle_mute() -> (u8, bool) {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+            .status();
+        read_volume()
+    }
+
+    pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
+        match action {
+            ControlAction::LockScreen => {
+                let _ = tokio::task::spawn_blocking(|| {
+                    let _ = Command::new("loginctl").arg("lock-session").spawn();
+                })
+                .await;
+                None
+            }
+            ControlAction::ScreenshotPortal => {
+                let _ = trigger_screenshot_portal().await;
+                None
+            }
+            ControlAction::VolumeDelta(_) | ControlAction::SetVolume(_) | ControlAction::ToggleMute => {
+                None
+            }
+        }
+    }
+
+    async fn trigger_screenshot_portal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = Connection::session().await?;
+        let proxy = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+        )
+        .await?;
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        opts.insert("interactive", Value::Bool(true));
+        let _: zbus::zvariant::OwnedObjectPath = proxy.call("Screenshot", &("", opts)).await?;
+        Ok(())
+    }
+
+    pub async fn send_desktop_notification(title: &str, body: &str) {
+        let Ok(conn) = Connection::session().await else {
+            return;
+        };
+        let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await
+        else {
+            return;
+        };
+        let actions: Vec<&str> = Vec::new();
+        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let _: Result<u32, _> = proxy
+            .call(
+                "Notify",
+                &("Glass Assist", 0u32, "emblem-default", title, body, actions, hints, 5000i32),
+            )
+            .await;
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use windows::Win32::Foundation::{BOOL, FILETIME};
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::SystemInformation::{
+        GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    use windows::Win32::System::Threading::GetSystemTimes;
+    use windows::Win32::UI::WindowsAndMessaging::LockWorkStation;
+
+    fn ft_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    fn read_win_cpu_times() -> Option<(u64, u64)> {
+        unsafe {
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let i = ft_to_u64(idle);
+                let tot = ft_to_u64(kernel).saturating_add(ft_to_u64(user));
+                Some((tot, i))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub struct SystemSampler {
+        prev_cpu: Option<(u64, u64)>,
+    }
+
+    impl SystemSampler {
+        pub fn new() -> Self {
+            Self {
+                prev_cpu: read_win_cpu_times(),
+            }
+        }
+
+        pub fn sample_proc(&mut self, prev_vol: u8, prev_muted: bool, max_vol: u8) -> SystemSnapshot {
+            let cpu_pct = if let Some((tot, idle)) = read_win_cpu_times() {
                 let pct = if let Some((pt, pi)) = self.prev_cpu {
                     let dt = tot.saturating_sub(pt);
                     let di = idle.saturating_sub(pi);
@@ -143,96 +365,122 @@ impl SystemSampler {
                 pct
             } else {
                 0.0
-            }
-        } else {
-            0.0
-        };
+            };
 
-        let (ram_used_gb, ram_total_gb) = fs::read_to_string("/proc/meminfo")
-            .map(|s| parse_proc_meminfo(&s))
-            .unwrap_or((0.0, 0.0));
-
-        let battery_pct = read_battery_pct();
-        let uptime_str = read_uptime_str();
-
-        SystemSnapshot {
-            cpu_pct,
-            ram_used_gb,
-            ram_total_gb,
-            battery_pct,
-            uptime_str,
-            volume_pct: prev_vol,
-            muted: prev_muted,
-            max_volume_pct: max_vol,
-        }
-    }
-}
-
-fn read_battery_pct() -> Option<u8> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("BAT") {
-            let cap_path = entry.path().join("capacity");
-            if let Ok(s) = fs::read_to_string(cap_path) {
-                if let Ok(v) = s.trim().parse::<u8>() {
-                    return Some(v.min(100));
+            let (ram_used_gb, ram_total_gb) = unsafe {
+                let mut mem = MEMORYSTATUSEX {
+                    dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                    ..Default::default()
+                };
+                if GlobalMemoryStatusEx(&mut mem).is_ok() {
+                    let total = mem.ullTotalPhys as f32 / (1024.0 * 1024.0 * 1024.0);
+                    let avail = mem.ullAvailPhys as f32 / (1024.0 * 1024.0 * 1024.0);
+                    ((total - avail).max(0.0), total)
+                } else {
+                    (0.0, 0.0)
                 }
+            };
+
+            let secs = unsafe { GetTickCount64() } / 1000;
+            let hours = secs / 3600;
+            let mins = (secs % 3600) / 60;
+            let uptime_str = if hours > 0 {
+                format!("{hours}h {mins:02}m")
+            } else {
+                format!("{mins}m")
+            };
+
+            SystemSnapshot {
+                cpu_pct,
+                ram_used_gb,
+                ram_total_gb,
+                battery_pct: None,
+                uptime_str,
+                volume_pct: prev_vol,
+                muted: prev_muted,
+                max_volume_pct: max_vol,
             }
         }
     }
-    None
-}
 
-fn read_uptime_str() -> String {
-    let Ok(raw) = fs::read_to_string("/proc/uptime") else {
-        return "—".into();
-    };
-    let secs = raw
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64;
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    if hours > 0 {
-        format!("{hours}h {mins:02}m")
-    } else {
-        format!("{mins}m")
+    fn with_endpoint_volume<T>(f: impl FnOnce(&IAudioEndpointVolume) -> Option<T>) -> Option<T> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+            f(&endpoint)
+        }
     }
-}
 
-pub fn read_volume() -> (u8, bool) {
-    if let Ok(out) = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(parsed) = parse_wpctl_volume(&s) {
-                return parsed;
+    pub fn query_max_volume_pct() -> u8 {
+        100
+    }
+
+    pub fn read_volume() -> (u8, bool) {
+        with_endpoint_volume(|ep| unsafe {
+            let scalar = ep.GetMasterVolumeLevelScalar().ok()?;
+            let muted = ep.GetMute().ok()?.as_bool();
+            let pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
+            Some((pct, muted))
+        })
+        .unwrap_or((50, false))
+    }
+
+    pub fn apply_volume_exact(pct: u8, max_pct: u8) -> (u8, bool) {
+        let clamped = pct.min(max_pct).min(100);
+        let _ = with_endpoint_volume(|ep| unsafe {
+            if clamped > 0 {
+                let _ = ep.SetMute(BOOL(0), std::ptr::null());
+            }
+            let _ = ep.SetMasterVolumeLevelScalar(clamped as f32 / 100.0, std::ptr::null());
+            Some(())
+        });
+        read_volume()
+    }
+
+    pub fn toggle_mute() -> (u8, bool) {
+        let _ = with_endpoint_volume(|ep| unsafe {
+            let cur = ep.GetMute().ok()?.as_bool();
+            let _ = ep.SetMute(BOOL(if cur { 0 } else { 1 }), std::ptr::null());
+            Some(())
+        });
+        read_volume()
+    }
+
+    pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
+        match action {
+            ControlAction::LockScreen => {
+                let _ = tokio::task::spawn_blocking(|| unsafe {
+                    let _ = LockWorkStation();
+                })
+                .await;
+                None
+            }
+            ControlAction::ScreenshotPortal => {
+                let _ = tokio::task::spawn_blocking(|| {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "start", "", "ms-screenclip:"])
+                        .spawn();
+                })
+                .await;
+                None
+            }
+            ControlAction::VolumeDelta(_) | ControlAction::SetVolume(_) | ControlAction::ToggleMute => {
+                None
             }
         }
     }
-    (50, false)
+
+    pub async fn send_desktop_notification(_title: &str, _body: &str) {}
 }
 
-fn apply_volume_exact(pct: u8, max_pct: u8) -> (u8, bool) {
-    let clamped = pct.min(max_pct);
-    let val = format!("{:.2}", clamped as f32 / 100.0);
-    let limit = format!("{:.2}", max_pct as f32 / 100.0);
-    if clamped > 0 {
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-            .status();
-    }
-    let _ = Command::new("wpctl")
-        .args(["set-volume", "-l", &limit, "@DEFAULT_AUDIO_SINK@", &val])
-        .status();
-    read_volume()
-}
+pub use platform::{
+    query_max_volume_pct, read_volume, run_control_action, send_desktop_notification, SystemSampler,
+};
 
-/// Serialized volume worker: eliminates concurrent `wpctl` races on rapid clicks
+/// Serialized volume worker: eliminates concurrent volume races on rapid clicks
 /// and coalesces high-rate slider drags into the latest exact target percentage.
 pub async fn run_volume_worker(
     mut rx: mpsc::UnboundedReceiver<VolumeCommand>,
@@ -248,7 +496,6 @@ pub async fn run_volume_worker(
     on_update(v0, m0, max_pct);
 
     while let Some(first) = rx.recv().await {
-        // Coalesce burst of queued commands (e.g. slider drag or rapid +/- taps)
         let mut pending = first;
         let mut acc_delta: i32 = match first {
             VolumeCommand::Delta(d) => d,
@@ -290,20 +537,17 @@ pub async fn run_volume_worker(
                 (v, mu, m.max(if v > 100 { 150 } else { 100 }))
             }
             VolumeCommand::SetExact(target) => {
-                let (v, mu) = apply_volume_exact(target, max_pct);
+                let (v, mu) = platform::apply_volume_exact(target, max_pct);
                 (v, mu, max_pct)
             }
             VolumeCommand::Delta(delta) => {
                 let (cur, _was_muted) = read_volume();
                 let target = (cur as i32 + delta).clamp(0, max_pct as i32) as u8;
-                let (v, mu) = apply_volume_exact(target, max_pct);
+                let (v, mu) = platform::apply_volume_exact(target, max_pct);
                 (v, mu, max_pct)
             }
             VolumeCommand::ToggleMute => {
-                let _ = Command::new("wpctl")
-                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                    .status();
-                let (v, mu) = read_volume();
+                let (v, mu) = platform::toggle_mute();
                 (v, mu, max_pct)
             }
         })
@@ -315,68 +559,10 @@ pub async fn run_volume_worker(
     }
 }
 
-pub async fn run_control_action(action: ControlAction) -> Option<(u8, bool)> {
-    match action {
-        ControlAction::LockScreen => {
-            let _ = tokio::task::spawn_blocking(|| {
-                let _ = Command::new("loginctl").arg("lock-session").spawn();
-            })
-            .await;
-            None
-        }
-        ControlAction::ScreenshotPortal => {
-            let _ = trigger_screenshot_portal().await;
-            None
-        }
-        ControlAction::VolumeDelta(_) | ControlAction::SetVolume(_) | ControlAction::ToggleMute => {
-            None
-        }
-    }
-}
-
 pub async fn query_volume_async() -> (u8, bool) {
     tokio::task::spawn_blocking(read_volume)
         .await
         .unwrap_or((50, false))
-}
-
-async fn trigger_screenshot_portal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let conn = Connection::session().await?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot",
-    )
-    .await?;
-    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-    opts.insert("interactive", Value::Bool(true));
-    let _: zbus::zvariant::OwnedObjectPath = proxy.call("Screenshot", &("", opts)).await?;
-    Ok(())
-}
-
-pub async fn send_desktop_notification(title: &str, body: &str) {
-    let Ok(conn) = Connection::session().await else {
-        return;
-    };
-    let Ok(proxy) = Proxy::new(
-        &conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    )
-    .await
-    else {
-        return;
-    };
-    let actions: Vec<&str> = Vec::new();
-    let hints: HashMap<&str, Value<'_>> = HashMap::new();
-    let _: Result<u32, _> = proxy
-        .call(
-            "Notify",
-            &("Glass Assist", 0u32, "emblem-default", title, body, actions, hints, 5000i32),
-        )
-        .await;
 }
 
 #[cfg(test)]
@@ -410,10 +596,8 @@ mod tests {
         assert_eq!(slider_x_to_volume_pct(48.0, 48.0, 264.0, 100), 0);
         assert_eq!(slider_x_to_volume_pct(180.0, 48.0, 264.0, 100), 50);
         assert_eq!(slider_x_to_volume_pct(312.0, 48.0, 264.0, 100), 100);
-        // Over-amplification (150% max): 2/3 along bar = 100%
         assert_eq!(slider_x_to_volume_pct(48.0 + 176.0, 48.0, 264.0, 150), 100);
         assert_eq!(slider_x_to_volume_pct(48.0 + 264.0, 48.0, 264.0, 150), 150);
-        // Clamping beyond track edges
         assert_eq!(slider_x_to_volume_pct(0.0, 48.0, 264.0, 100), 0);
         assert_eq!(slider_x_to_volume_pct(999.0, 48.0, 264.0, 150), 150);
     }

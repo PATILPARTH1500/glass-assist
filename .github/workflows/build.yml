@@ -1,0 +1,43 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --release
+      - name: Build release binary
+        run: cargo build --release
+      - name: Upload glass-assist.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: glass-assist-windows-x86_64
+          path: target/release/glass-assist.exe
+
+  linux:
+    name: Linux (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --release
+      - name: Build release binary
+        run: cargo build --release
+      - name: Upload glass-assist (Linux)
+        uses: actions/upload-artifact@v4
+        with:
+          name: glass-assist-linux-x86_64
+          path: target/release/glass-assist

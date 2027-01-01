@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use glass_assist::render::anim::{
     advance_frame_deadline, gnome_animations_enabled, AnimRect, TransitionAnim, TransitionKind,
     FRAME_INTERVAL,
@@ -26,18 +28,20 @@ use glass_assist::state::{
 use glass_assist::wallpaper::WallpaperCache;
 use glass_assist::x11_window::{
     canvas_pos_for_ball, choose_hub_anchor, clamp_to_workarea, hub_mode_input_rect,
-    hub_mode_offset, HubAnchor, UiEvent, X11Manager, BALL_GUTTER, BALL_WIN_H, BALL_WIN_W,
-    HUB_CANVAS_H, HUB_CANVAS_W, HUB_GUTTER,
+    hub_mode_offset, HubAnchor, UiEvent, WindowId as Window, X11Manager, BALL_GUTTER, BALL_WIN_H,
+    BALL_WIN_W, HUB_CANVAS_H, HUB_CANVAS_W, HUB_GUTTER,
 };
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc as tokio_mpsc;
-use x11rb::protocol::xproto::Window;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HubMode {
@@ -90,13 +94,15 @@ impl WindowUiState {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct WakePipe {
     read_fd: i32,
     write_fd: i32,
 }
 
+#[cfg(target_os = "linux")]
 impl WakePipe {
-    fn new() -> Self {
+    fn new(_hub_win: Window) -> Self {
         let mut fds = [0i32; 2];
         unsafe {
             assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
@@ -129,6 +135,7 @@ impl WakePipe {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for WakePipe {
     fn drop(&mut self) {
         unsafe {
@@ -138,15 +145,63 @@ impl Drop for WakePipe {
     }
 }
 
-fn acquire_single_instance_lock() -> Option<std::fs::File> {
+#[cfg(target_os = "windows")]
+struct WakePipe {
+    hub_win: Window,
+}
+
+#[cfg(target_os = "windows")]
+impl WakePipe {
+    fn new(hub_win: Window) -> Self {
+        Self { hub_win }
+    }
+
+    fn wake(&self) {
+        glass_assist::win_window::post_wake_to_window(self.hub_win);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SingleInstanceGuard(#[allow(dead_code)] std::fs::File);
+
+#[cfg(target_os = "linux")]
+fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
     let uid = unsafe { libc::getuid() };
     let path = format!("/tmp/glass-assist-{uid}.lock");
     let file = OpenOptions::new().create(true).write(true).open(path).ok()?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        Some(file)
+        Some(SingleInstanceGuard(file))
     } else {
         None
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\GlassAssistSingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            None
+        } else {
+            Some(SingleInstanceGuard(handle))
+        }
     }
 }
 
@@ -201,18 +256,49 @@ fn shift_hitboxes(mut hits: Vec<Hitbox>, dx: f32, dy: f32) -> Vec<Hitbox> {
 }
 
 fn toggle_autostart_file() {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let path = PathBuf::from(&home).join(".config/autostart/glass-assist.desktop");
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    } else {
-        if let Some(p) = path.parent() {
-            let _ = std::fs::create_dir_all(p);
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let path = PathBuf::from(&home).join(".config/autostart/glass-assist.desktop");
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            if let Some(p) = path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Glass Assist\nComment=Frosted White Assistive Ball\nExec={home}/.local/bin/glass-assist\nIcon={home}/.local/share/daily-glass-widget/icon.svg\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n"
+            );
+            let _ = std::fs::write(&path, content);
         }
-        let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Glass Assist\nComment=Frosted White Assistive Ball\nExec={home}/.local/bin/glass-assist\nIcon={home}/.local/share/daily-glass-widget/icon.svg\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n"
-        );
-        let _ = std::fs::write(&path, content);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+        };
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let val_name = w!("GlassAssist");
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_WRITE, &mut hkey).is_ok() {
+                let exists = RegQueryValueExW(hkey, val_name, None, None, None, None).is_ok();
+                if exists {
+                    let _ = RegDeleteValueW(hkey, val_name);
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let cmd = format!("\"{}\"", exe.display());
+                    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                    let bytes = std::slice::from_raw_parts(
+                        wide.as_ptr() as *const u8,
+                        wide.len() * std::mem::size_of::<u16>(),
+                    );
+                    let _ = RegSetValueExW(hkey, val_name, 0, REG_SZ, Some(bytes));
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
     }
 }
 
@@ -281,7 +367,7 @@ fn main() {
     let (ix, iy, iw, ih) = hub_mode_input_rect(hub_anchor, BALL_WIN_W, BALL_WIN_H, BALL_GUTTER);
     x11.set_input_rect(hub_win, ix, iy, iw, ih);
 
-    let wake = Arc::new(WakePipe::new());
+    let wake = Arc::new(WakePipe::new(hub_win));
     let (bg_ev_tx, bg_ev_rx) = std_mpsc::channel::<BgEvent>();
     let (bg_cmd_tx, mut bg_cmd_rx) = tokio_mpsc::unbounded_channel::<BgCommand>();
 
@@ -702,23 +788,30 @@ fn main() {
             30_000
         };
 
-        let mut fds = [
-            libc::pollfd {
-                fd: x11.raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        #[cfg(target_os = "linux")]
+        {
+            let mut fds = [
+                libc::pollfd {
+                    fd: x11.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+            }
+            if (fds[1].revents & libc::POLLIN) != 0 {
+                wake.drain();
+            }
         }
-        if (fds[1].revents & libc::POLLIN) != 0 {
-            wake.drain();
+        #[cfg(target_os = "windows")]
+        {
+            x11.wait_for_events(timeout_ms.max(0) as u32);
         }
 
         // 4. Process timers & periodic checks
