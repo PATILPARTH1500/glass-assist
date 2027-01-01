@@ -12,17 +12,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowRect,
-    LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, RegisterClassExW,
-    SendMessageW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MONITORINFOF_PRIMARY, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW,
+    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    GWL_EXSTYLE, HTCAPTION, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MONITORINFOF_PRIMARY, MSG,
     PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub type WindowId = isize;
@@ -148,6 +149,9 @@ pub enum UiEvent {
     ButtonPress { win: WindowId, button: u8, x: f32, y: f32, root_x: i32, root_y: i32, time: u32 },
     ButtonRelease { win: WindowId, button: u8, x: f32, y: f32, root_x: i32, root_y: i32, time: u32 },
     KeyEscape { win: WindowId },
+    KeyEnter { win: WindowId },
+    KeyBackspace { win: WindowId },
+    KeyChar { win: WindowId, ch: char },
     CloseRequested { win: WindowId },
     PresentComplete { win: WindowId, serial: u32 },
 }
@@ -272,6 +276,21 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 push_ui_event(UiEvent::KeyEscape { win: win_id });
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            match code {
+                0x08 => push_ui_event(UiEvent::KeyBackspace { win: win_id }),
+                0x0D => push_ui_event(UiEvent::KeyEnter { win: win_id }),
+                0x1B => push_ui_event(UiEvent::KeyEscape { win: win_id }),
+                c if c >= 0x20 && c != 0x7F => {
+                    if let Some(ch) = char::from_u32(c) {
+                        push_ui_event(UiEvent::KeyChar { win: win_id, ch });
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -484,6 +503,21 @@ impl X11Manager {
             }
             unsafe {
                 let _ = DestroyWindow(HWND(win as *mut _));
+            }
+        }
+    }
+
+    pub fn set_focus_for_typing(&self, win: WindowId, enable: bool) {
+        let hwnd = HWND(win as *mut _);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let no_act = WS_EX_NOACTIVATE.0 as isize;
+            if enable {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !no_act);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            } else {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | no_act);
             }
         }
     }

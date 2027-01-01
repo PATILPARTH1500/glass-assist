@@ -62,7 +62,7 @@ fn main() {
 
     let mut st = AppState::default();
     st.days.insert(today_key(), DayProgress {
-        protein: 75, steps: 10, study: 4.5, gym: true, noporn: true, sleep: false,
+        protein: 75, steps: 10, study: 4.5, gym: true, noporn: true, sleep: false, ..Default::default()
     });
     st.weeks.insert(current_week_key(), 6);
 
@@ -80,7 +80,8 @@ fn main() {
     });
     overlay_premul(&mut bg, &menu_pm, 130, 20);
 
-    let (chk_pm, _) = render_checklist(&fonts, &wp, &st, false, false, None, None, None, 720.0 + 470.0, 10.0);
+    let edit = glass_assist::render::widgets::checklist::ChecklistEditState::default();
+    let (chk_pm, _) = render_checklist(&fonts, &wp, &st, &edit, 0, false, false, None, None, None, 720.0 + 470.0, 10.0);
     overlay_premul(&mut bg, &chk_pm, 470, 10);
 
     let media = MediaSnapshot {

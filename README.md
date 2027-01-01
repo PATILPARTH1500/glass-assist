@@ -9,7 +9,7 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
 - **Single Floating Assistive Ball (`64px`)** — Concentric iPhone AssistiveTouch–inspired orb with a live daily progress ring, unread iPhone notification dot, and active Spotify playback dot. Drag anywhere across single or multi-monitor setups; tap once to expand.
 - **Smooth 60fps Zero-Resize Transitions** — Fixed transparent canvas with click-through (`XShape` on Linux, native `WS_EX_LAYERED` per-pixel alpha on Windows) and VSync-locked presentation (`MIT-SHM + Present` on Linux, `UpdateLayeredWindow` on Windows). Respects OS Reduced Motion settings.
 - **Modular Widgets + Pop-out Desktop Cards** — Tap any tile to open it inside the hub, or click **`↗`** to detach it as an independent floating desktop card sharing the same single Rust process:
-  1. **Todo / Checklist** — Track daily habits (`100g Protein`, `10k Steps`, `Study Session 6 hrs`, `Gym`, `No Porn`, `8 hrs Sleep`), consecutive-day streak counter, two-step daily reset, and a `Weekly 10 km Run` tracker (ISO week reset).
+  1. **Editable Todo / Checklist** — Track daily habits (`100g Protein`, `10k Steps`, `Study Session 6 hrs`, `Gym`, `No Porn`, `8 hrs Sleep`), consecutive-day streak counter, two-step daily reset, and a `Weekly 10 km Run` tracker. Click **Edit** anytime to **add**, **rename inline**, or **delete** custom tasks (with scroll support).
   2. **Spotify / Media** — Connects automatically to Spotify Desktop or Spotify Web (Chrome/Edge/Firefox) via **MPRIS** on Linux and **Windows SMTC** (`GlobalSystemMediaTransportControls`) on Windows — zero API keys required — with album art, track/artist, progress bar, Play/Pause, crisp Prev/Next, and **Open Spotify**.
   3. **iPhone Notifications** —
      - **Linux:** Native Apple **ANCS** over Bluetooth LE via BlueZ 5.x (no iOS app or `sudo` needed).
@@ -17,7 +17,8 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
   4. **Focus Timer** — Zero-drift `25m / 50m / 60m` countdown timer that automatically credits completed study sessions to your daily `Study Session` goal.
   5. **Controls** — Precision draggable volume slider (`0–100%`, plus `150%` over-amplification on GNOME), scroll-wheel `±2%` fine control, Mute toggle, interactive Screenshot (XDG Portal on Linux / Snipping Tool `ms-screenclip:` on Windows), Lock Screen, Float on Top / Desktop toggle, and Lock Ball drag toggle.
   6. **System** — Lightweight live CPU %, RAM usage, battery %, and uptime (`/proc` on Linux, Win32 APIs on Windows).
-- **Native System Tray** — `StatusNotifierItem` + `dbusmenu` on Linux, native `Shell_NotifyIconW` tray menu on Windows (including Start on Login / Start with Windows).
+- **Automatic Over-The-Air Updates** — Every push to `main` publishes a rolling [`latest`](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest) release; installed apps automatically check, download, swap, and relaunch in the background (or on demand via tray → **Check for Updates**).
+- **Native System Tray** — `StatusNotifierItem` + `dbusmenu` on Linux, native `Shell_NotifyIconW` tray menu on Windows (including Start on Login / Start with Windows and Check for Updates).
 
 ---
 
@@ -27,14 +28,14 @@ A lightweight, pure-**Rust** iPhone AssistiveTouch–style floating **Assistive 
 
 #### Option 1: Download Pre-built `glass-assist.exe` (Recommended — No Rust Required)
 
-1. Open the [**Actions**](https://github.com/PATILPARTH1500/glass-assist/actions) tab in this repository and click the latest green **Build & Release** workflow run.
-2. Scroll down to **Artifacts** and download **`glass-assist-windows-x86_64`**.
-3. Extract the `.zip` archive and move `glass-assist.exe` to a permanent folder, for example:
+1. Download **`glass-assist-windows-x86_64.exe`** directly from the [**Latest Release**](https://github.com/PATILPARTH1500/glass-assist/releases/tag/latest) (auto-updated on every push to `main`).
+2. Move it to a permanent folder, for example:
    ```powershell
    %LOCALAPPDATA%\GlassAssist\glass-assist.exe
    ```
-4. Double-click **`glass-assist.exe`** to launch it (it runs silently with no console window and places the floating Assistive Ball in the top-right corner).
+3. Double-click **`glass-assist.exe`** to launch it (it runs silently with no console window and places the floating Assistive Ball in the top-right corner).
    > If Windows SmartScreen prompts because the binary is unsigned, click **More info → Run anyway**.
+4. **Automatic Updates:** Once installed, Glass Assist checks for new builds automatically on startup and every 15 minutes (or via tray → **Check for Updates**) and updates itself in place.
 5. **Start with Windows (optional):** Right-click the **Glass Assist** icon in the Windows system tray and click **Toggle Start with Windows** (adds/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\GlassAssist`).
 
 #### Option 2: Build from Source on Windows

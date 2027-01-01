@@ -147,6 +147,61 @@ where
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskConfig {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub step_label: Option<String>,
+    #[serde(default = "default_done_text")]
+    pub done_text: String,
+}
+
+fn default_done_text() -> String {
+    "Done".into()
+}
+
+pub fn default_tasks() -> Vec<TaskConfig> {
+    vec![
+        TaskConfig {
+            id: "protein".into(),
+            label: "100g Protein".into(),
+            step_label: Some("+25g".into()),
+            done_text: "Done".into(),
+        },
+        TaskConfig {
+            id: "steps".into(),
+            label: "10k Steps".into(),
+            step_label: Some("+2k".into()),
+            done_text: "Done".into(),
+        },
+        TaskConfig {
+            id: "study".into(),
+            label: "Study Session".into(),
+            step_label: Some("+1h".into()),
+            done_text: "Done".into(),
+        },
+        TaskConfig {
+            id: "gym".into(),
+            label: "Gym".into(),
+            step_label: None,
+            done_text: "Done".into(),
+        },
+        TaskConfig {
+            id: "noporn".into(),
+            label: "No Porn".into(),
+            step_label: None,
+            done_text: "Clean".into(),
+        },
+        TaskConfig {
+            id: "sleep".into(),
+            label: "8 hrs Sleep".into(),
+            step_label: None,
+            done_text: "Rested".into(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DayProgress {
     #[serde(default, deserialize_with = "de_u32_lenient")]
@@ -161,6 +216,8 @@ pub struct DayProgress {
     pub noporn: bool,
     #[serde(default, deserialize_with = "de_bool_lenient")]
     pub sleep: bool,
+    #[serde(default)]
+    pub custom: BTreeMap<String, bool>,
 }
 
 impl DayProgress {
@@ -200,6 +257,8 @@ pub struct WindowPos {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppState {
+    #[serde(default = "default_tasks")]
+    pub tasks: Vec<TaskConfig>,
     #[serde(default)]
     pub days: BTreeMap<String, DayProgress>,
     #[serde(default, deserialize_with = "de_weeks_lenient")]
@@ -217,6 +276,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            tasks: default_tasks(),
             days: BTreeMap::new(),
             weeks: BTreeMap::new(),
             ball_pos: None,
@@ -429,6 +489,7 @@ impl AppState {
                             _ => PinMode::Top,
                         };
                         let migrated = AppState {
+                            tasks: default_tasks(),
                             days: leg.days,
                             weeks: leg.weeks,
                             ball_pos,
@@ -487,8 +548,100 @@ impl AppState {
             "gym" => d.gym = !d.gym,
             "noporn" => d.noporn = !d.noporn,
             "sleep" => d.sleep = !d.sleep,
-            _ => {}
+            other => {
+                let entry = d.custom.entry(other.to_string()).or_insert(false);
+                *entry = !*entry;
+            }
         }
+    }
+
+    pub fn add_task(&mut self, label: &str) -> Option<String> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut idx = self.tasks.len() + 1;
+        let id = loop {
+            let cand = format!("custom_{idx}");
+            if !self.tasks.iter().any(|t| t.id == cand) {
+                break cand;
+            }
+            idx += 1;
+        };
+        self.tasks.push(TaskConfig {
+            id: id.clone(),
+            label: trimmed.chars().take(36).collect(),
+            step_label: None,
+            done_text: "Done".into(),
+        });
+        Some(id)
+    }
+
+    pub fn rename_task(&mut self, id: &str, new_label: &str) -> bool {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.label = trimmed.chars().take(36).collect();
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_task(&mut self, id: &str) -> bool {
+        let before = self.tasks.len();
+        self.tasks.retain(|t| t.id != id);
+        self.tasks.len() < before
+    }
+
+    pub fn reset_default_tasks(&mut self) {
+        self.tasks = default_tasks();
+    }
+
+    pub fn task_progress(&self, day: &DayProgress, task: &TaskConfig) -> (bool, f32, String) {
+        match task.id.as_str() {
+            "protein" => (
+                day.protein >= 100,
+                (day.protein as f32 / 100.0).min(1.0),
+                format!("{}/100g", day.protein),
+            ),
+            "steps" => (
+                day.steps >= 10,
+                (day.steps as f32 / 10.0).min(1.0),
+                format!("{}/10k", day.steps),
+            ),
+            "study" => {
+                let s = if (day.study - day.study.round()).abs() < 0.05 {
+                    format!("{}/6h", day.study.round() as u32)
+                } else {
+                    format!("{:.1}/6h", day.study)
+                };
+                (day.study >= 5.99, (day.study / 6.0).min(1.0), s)
+            }
+            "gym" => (day.gym, if day.gym { 1.0 } else { 0.0 }, String::new()),
+            "noporn" => (day.noporn, if day.noporn { 1.0 } else { 0.0 }, String::new()),
+            "sleep" => (day.sleep, if day.sleep { 1.0 } else { 0.0 }, String::new()),
+            other => {
+                let done = day.custom.get(other).copied().unwrap_or(false);
+                (done, if done { 1.0 } else { 0.0 }, String::new())
+            }
+        }
+    }
+
+    pub fn day_completed_count(&self, day: &DayProgress) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| self.task_progress(day, t).0)
+            .count()
+    }
+
+    pub fn daily_total(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_day_complete(&self, day: &DayProgress) -> bool {
+        !self.tasks.is_empty() && self.day_completed_count(day) == self.tasks.len()
     }
 
     pub fn step_task(&mut self, id: &str, delta: i32) {
@@ -553,20 +706,25 @@ impl AppState {
     }
 
     pub fn daily_completed_count(&self) -> usize {
-        self.today().completed_count()
+        let d = self.today();
+        self.day_completed_count(&d)
     }
 
     pub fn compute_streak_from(&self, today: NaiveDate) -> u32 {
         let mut streak = 0u32;
         let today_str = today.format("%Y-%m-%d").to_string();
-        if self.days.get(&today_str).is_some_and(|d| d.is_all_done()) {
+        if self
+            .days
+            .get(&today_str)
+            .is_some_and(|d| self.is_day_complete(d))
+        {
             streak += 1;
         }
         let mut cursor = today;
         while let Some(prev) = cursor.pred_opt() {
             cursor = prev;
             let k = cursor.format("%Y-%m-%d").to_string();
-            if self.days.get(&k).is_some_and(|d| d.is_all_done()) {
+            if self.days.get(&k).is_some_and(|d| self.is_day_complete(d)) {
                 streak += 1;
             } else {
                 break;
@@ -626,6 +784,34 @@ mod tests {
         assert_eq!(st.pin_mode, PinMode::Desktop);
         assert!(current.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_custom_tasks_add_rename_toggle_delete_and_persist() {
+        let dir = tmp_dir("custom-tasks");
+        let cfg = dir.join("state.json");
+        let mut st = AppState::default();
+        assert_eq!(st.daily_total(), 6);
+
+        let cid = st.add_task("Read 20 pages").expect("add custom task");
+        assert_eq!(st.daily_total(), 7);
+        assert!(st.rename_task(&cid, "Read 30 pages"));
+        assert_eq!(st.tasks.last().unwrap().label, "Read 30 pages");
+
+        st.toggle_task(&cid);
+        assert_eq!(st.daily_completed_count(), 1);
+        st.save_atomic(&cfg).unwrap();
+
+        let reloaded = AppState::load_or_migrate(&cfg, &dir.join("none.json"));
+        assert_eq!(reloaded.daily_total(), 7);
+        assert_eq!(reloaded.daily_completed_count(), 1);
+        assert_eq!(reloaded.tasks.last().unwrap().label, "Read 30 pages");
+
+        let mut st2 = reloaded;
+        assert!(st2.delete_task(&cid));
+        assert_eq!(st2.daily_total(), 6);
+        assert_eq!(st2.daily_completed_count(), 0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -711,6 +897,7 @@ mod tests {
                 gym: true,
                 noporn: true,
                 sleep: true,
+                custom: BTreeMap::new(),
             },
         );
         assert_eq!(st.compute_streak_from(today), 2);

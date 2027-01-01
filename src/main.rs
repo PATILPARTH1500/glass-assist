@@ -7,7 +7,9 @@ use glass_assist::render::anim::{
 use glass_assist::render::ball::{render_ball, BallRenderInput};
 use glass_assist::render::glass::{render_without_shell, FontEngine, Hitbox};
 use glass_assist::render::menu::{render_menu, MenuRenderInput, MENU_WIN_H, MENU_WIN_W};
-use glass_assist::render::widgets::checklist::render_checklist;
+use glass_assist::render::widgets::checklist::{
+    render_checklist, ChecklistEditField, ChecklistEditState,
+};
 use glass_assist::render::widgets::controls::{controls_slider_track_x_w, render_controls};
 use glass_assist::render::widgets::focus::render_focus;
 use glass_assist::render::widgets::iphone::render_iphone;
@@ -21,6 +23,7 @@ use glass_assist::services::controls::{
 };
 use glass_assist::services::mpris::{run_mpris_loop, MediaCommand, MediaSnapshot};
 use glass_assist::services::tray::{run_tray_service, TrayEvent};
+use glass_assist::services::updater::{cleanup_old_binary, run_updater_loop};
 use glass_assist::state::{
     default_config_path, default_legacy_path, today_key, AppState, FocusTimerState, PinMode,
     WidgetKind, WindowPos,
@@ -55,6 +58,7 @@ enum BgEvent {
     Ancs(AncsSnapshot),
     Tray(TrayEvent),
     Volume(u8, bool, u8),
+    UpdateRestart(String),
 }
 
 enum BgCommand {
@@ -62,6 +66,7 @@ enum BgCommand {
     Ancs(AncsCommand),
     Control(ControlAction),
     Volume(VolumeCommand),
+    CheckUpdates,
     Notify(String, String),
 }
 
@@ -303,11 +308,24 @@ fn toggle_autostart_file() {
 }
 
 fn main() {
-    let _lock = match acquire_single_instance_lock() {
-        Some(f) => f,
-        None => {
-            eprintln!("[glass-assist] Already running.");
-            return;
+    cleanup_old_binary();
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    let _lock = {
+        let mut acquired = None;
+        let attempts = if after_update { 60 } else { 1 };
+        for _ in 0..attempts {
+            if let Some(f) = acquire_single_instance_lock() {
+                acquired = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match acquired {
+            Some(f) => f,
+            None => {
+                eprintln!("[glass-assist] Already running.");
+                return;
+            }
         }
     };
 
@@ -426,6 +444,17 @@ fn main() {
                 .await;
             });
 
+            let (upd_tx, upd_rx) = tokio_mpsc::unbounded_channel::<()>();
+            let ev_u = bg_ev_tx.clone();
+            let w_u = Arc::clone(&wake_bg);
+            tokio::spawn(async move {
+                run_updater_loop(upd_rx, move |sha| {
+                    let _ = ev_u.send(BgEvent::UpdateRestart(sha));
+                    w_u.wake();
+                })
+                .await;
+            });
+
             while let Some(cmd) = bg_cmd_rx.recv().await {
                 match cmd {
                     BgCommand::Media(mc) => {
@@ -441,6 +470,9 @@ fn main() {
                     }
                     BgCommand::Volume(vc) => {
                         let _ = vol_cmd_tx.send(vc);
+                    }
+                    BgCommand::CheckUpdates => {
+                        let _ = upd_tx.send(());
                     }
                     BgCommand::Notify(title, body) => {
                         tokio::spawn(async move {
@@ -466,6 +498,7 @@ fn main() {
     let mut ball_drag_started = false;
     let mut ignore_next_reanchor = false;
     let mut vol_dragging_win: Option<Window> = None;
+    let mut checklist_edit = ChecklistEditState::default();
 
     let mut active_anim: Option<TransitionAnim> = None;
     let mut pending_anim_hits: Option<Vec<Hitbox>> = None;
@@ -528,11 +561,13 @@ fn main() {
         let canvas_rel_y = (win_y - mon.y) as f32;
 
         // Pre-render the exact resting 404×538 target snapshot + shifted hitboxes once
+        let no_edit = ChecklistEditState::default();
         let (to_raw_pm, to_raw_hits) = render_hub_mode(
             next_mode,
             &fonts,
             wp,
             state,
+            &no_edit,
             media,
             ancs,
             sys_snap,
@@ -578,6 +613,7 @@ fn main() {
                     &fonts,
                     wp,
                     state,
+                    &no_edit,
                     media,
                     ancs,
                     sys_snap,
@@ -598,6 +634,7 @@ fn main() {
                     &fonts,
                     wp,
                     state,
+                    &no_edit,
                     media,
                     ancs,
                     sys_snap,
@@ -718,6 +755,7 @@ fn main() {
                     &fonts,
                     &wp,
                     &state,
+                    &checklist_edit,
                     &media,
                     &ancs,
                     &sys_snap,
@@ -742,6 +780,7 @@ fn main() {
                     &fonts,
                     &wp,
                     &state,
+                    &checklist_edit,
                     &media,
                     &ancs,
                     &sys_snap,
@@ -890,7 +929,15 @@ fn main() {
                         mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
                     }
                 }
+                BgEvent::UpdateRestart(_sha) => {
+                    should_quit = true;
+                }
+                BgEvent::Tray(TrayEvent::CheckUpdates) => {
+                    let _ = bg_cmd_tx.send(BgCommand::CheckUpdates);
+                }
                 BgEvent::Tray(TrayEvent::ToggleMenu) => {
+                    checklist_edit.close();
+                    x11.set_focus_for_typing(hub_win, false);
                     let next = if hub_mode == HubMode::Ball {
                         HubMode::Menu
                     } else {
@@ -1092,8 +1139,50 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::KeyChar { win, ch } => {
+                    if checklist_edit.is_typing() && checklist_edit.draft.chars().count() < 36 {
+                        checklist_edit.draft.push(ch);
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                        let _ = win;
+                    }
+                }
+                UiEvent::KeyBackspace { win } => {
+                    if checklist_edit.is_typing() {
+                        checklist_edit.draft.pop();
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                        let _ = win;
+                    }
+                }
+                UiEvent::KeyEnter { win } => {
+                    if let Some(field) = checklist_edit.active_field.take() {
+                        let draft = std::mem::take(&mut checklist_edit.draft);
+                        match field {
+                            ChecklistEditField::AddNew => {
+                                if state.add_task(&draft).is_some() {
+                                    let _ = state.save_atomic(&config_path);
+                                }
+                            }
+                            ChecklistEditField::Rename(id) => {
+                                if state.rename_task(&id, &draft) {
+                                    let _ = state.save_atomic(&config_path);
+                                }
+                            }
+                        }
+                        x11.set_focus_for_typing(win, false);
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                    }
+                }
                 UiEvent::KeyEscape { win } => {
-                    if win == hub_win && hub_mode != HubMode::Ball {
+                    if checklist_edit.active_field.is_some() {
+                        checklist_edit.active_field = None;
+                        checklist_edit.draft.clear();
+                        x11.set_focus_for_typing(win, false);
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                    } else if checklist_edit.editing {
+                        checklist_edit.close();
+                        x11.set_focus_for_typing(win, false);
+                        mark_all_dirty(&mut dirty_windows, hub_win, &popouts);
+                    } else if win == hub_win && hub_mode != HubMode::Ball {
                         start_transition(
                             HubMode::Ball,
                             &mut x11,
@@ -1134,11 +1223,23 @@ fn main() {
                     if button == 4 || button == 5 {
                         let is_iphone = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Iphone))
                             || popouts.get(&win) == Some(&WidgetKind::Iphone);
+                        let is_checklist = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Checklist))
+                            || popouts.get(&win) == Some(&WidgetKind::Checklist);
                         let is_controls = (win == hub_win && hub_mode == HubMode::Widget(WidgetKind::Controls))
                             || popouts.get(&win) == Some(&WidgetKind::Controls);
                         if is_iphone {
                             if let Some(u) = ui_states.get_mut(&win) {
                                 let max_scroll = ancs.notifications.len().saturating_sub(4);
+                                if button == 4 {
+                                    u.scroll_idx = u.scroll_idx.saturating_sub(1);
+                                } else {
+                                    u.scroll_idx = (u.scroll_idx + 1).min(max_scroll);
+                                }
+                                mark_dirty(&mut dirty_windows, win);
+                            }
+                        } else if is_checklist {
+                            if let Some(u) = ui_states.get_mut(&win) {
+                                let max_scroll = state.tasks.len().saturating_sub(6);
                                 if button == 4 {
                                     u.scroll_idx = u.scroll_idx.saturating_sub(1);
                                 } else {
@@ -1295,6 +1396,7 @@ fn main() {
                             hub_anchor,
                             &mut x11,
                             &mut state,
+                            &mut checklist_edit,
                             &config_path,
                             &mut ui_states,
                             &mut popouts,
@@ -1324,6 +1426,7 @@ fn render_hub_mode(
     fonts: &FontEngine,
     wp: &WallpaperCache,
     state: &AppState,
+    checklist_edit: &ChecklistEditState,
     media: &MediaSnapshot,
     ancs: &AncsSnapshot,
     sys_snap: &SystemSnapshot,
@@ -1343,7 +1446,7 @@ fn render_hub_mode(
             wp,
             &BallRenderInput {
                 daily_done: state.daily_completed_count(),
-                daily_total: 6,
+                daily_total: state.daily_total(),
                 unread_iphone,
                 media_playing: media.playing,
                 focus_running: focus_timer.running,
@@ -1358,7 +1461,7 @@ fn render_hub_mode(
             wp,
             &MenuRenderInput {
                 daily_done: state.daily_completed_count(),
-                daily_total: 6,
+                daily_total: state.daily_total(),
                 unread_iphone,
                 iphone_connected: matches!(
                     ancs.status,
@@ -1376,7 +1479,7 @@ fn render_hub_mode(
             },
         ),
         HubMode::Widget(kind) => render_widget_kind(
-            kind, false, fonts, wp, state, media, ancs, sys_snap, focus_timer,
+            kind, false, fonts, wp, state, checklist_edit, media, ancs, sys_snap, focus_timer,
             reset_confirming, scroll_idx, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
         ),
     }
@@ -1389,6 +1492,7 @@ fn render_widget_kind(
     fonts: &FontEngine,
     wp: &WallpaperCache,
     state: &AppState,
+    checklist_edit: &ChecklistEditState,
     media: &MediaSnapshot,
     ancs: &AncsSnapshot,
     sys_snap: &SystemSnapshot,
@@ -1403,7 +1507,7 @@ fn render_widget_kind(
 ) -> (Pixmap, Vec<Hitbox>) {
     match kind {
         WidgetKind::Checklist => render_checklist(
-            fonts, wp, state, reset_confirming, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
+            fonts, wp, state, checklist_edit, scroll_idx, reset_confirming, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
         ),
         WidgetKind::Spotify => render_spotify(
             fonts, wp, media, is_popout, hover_id, pressed_id, pointer, win_rel_x, win_rel_y,
@@ -1432,6 +1536,7 @@ fn handle_action<F>(
     hub_anchor: HubAnchor,
     x11: &mut X11Manager,
     state: &mut AppState,
+    checklist_edit: &mut ChecklistEditState,
     config_path: &std::path::Path,
     ui_states: &mut HashMap<Window, WindowUiState>,
     popouts: &mut HashMap<Window, WidgetKind>,
@@ -1468,6 +1573,8 @@ fn handle_action<F>(
 {
     match action {
         "collapse_btn" | "collapse_home" if win == hub_win => {
+            checklist_edit.close();
+            x11.set_focus_for_typing(hub_win, false);
             start_transition(
                 HubMode::Ball, x11, state, ui_states, hub_mode, hub_anchor,
                 active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
@@ -1475,11 +1582,48 @@ fn handle_action<F>(
             );
         }
         "back_menu" if win == hub_win => {
+            checklist_edit.close();
+            x11.set_focus_for_typing(hub_win, false);
             start_transition(
                 HubMode::Menu, x11, state, ui_states, hub_mode, hub_anchor,
                 active_anim, pending_anim_hits, dirty, media, ancs, sys_snap, focus_timer,
                 reset_confirm_until.is_some(), wp,
             );
+        }
+        "checklist_edit_toggle" => {
+            if checklist_edit.editing {
+                checklist_edit.close();
+                x11.set_focus_for_typing(win, false);
+            } else {
+                checklist_edit.editing = true;
+                checklist_edit.active_field = None;
+                checklist_edit.draft.clear();
+            }
+            mark_all_dirty(dirty, hub_win, popouts);
+        }
+        "task_add_box" => {
+            checklist_edit.editing = true;
+            checklist_edit.active_field = Some(ChecklistEditField::AddNew);
+            checklist_edit.draft.clear();
+            x11.set_focus_for_typing(win, true);
+            mark_all_dirty(dirty, hub_win, popouts);
+        }
+        "task_add_submit" => {
+            let draft = std::mem::take(&mut checklist_edit.draft);
+            if state.add_task(&draft).is_some() {
+                let _ = state.save_atomic(config_path);
+            }
+            checklist_edit.active_field = None;
+            x11.set_focus_for_typing(win, false);
+            mark_all_dirty(dirty, hub_win, popouts);
+        }
+        "tasks_reset_defaults" => {
+            state.reset_default_tasks();
+            let _ = state.save_atomic(config_path);
+            checklist_edit.active_field = None;
+            checklist_edit.draft.clear();
+            x11.set_focus_for_typing(win, false);
+            mark_all_dirty(dirty, hub_win, popouts);
         }
         "close_popout" if win != hub_win => {
             if popouts.remove(&win).is_some() {
@@ -1642,6 +1786,27 @@ fn handle_action<F>(
                 state.toggle_task(tid);
                 let _ = state.save_atomic(config_path);
                 mark_all_dirty(dirty, hub_win, popouts);
+            } else if let Some(tid) = other.strip_prefix("task_rename:") {
+                if let Some(t) = state.tasks.iter().find(|t| t.id == tid) {
+                    checklist_edit.editing = true;
+                    checklist_edit.active_field = Some(ChecklistEditField::Rename(t.id.clone()));
+                    checklist_edit.draft = t.label.clone();
+                    x11.set_focus_for_typing(win, true);
+                    mark_all_dirty(dirty, hub_win, popouts);
+                }
+            } else if let Some(tid) = other.strip_prefix("task_delete:") {
+                if state.delete_task(tid) {
+                    let _ = state.save_atomic(config_path);
+                    if checklist_edit.active_field == Some(ChecklistEditField::Rename(tid.into())) {
+                        checklist_edit.active_field = None;
+                        checklist_edit.draft.clear();
+                        x11.set_focus_for_typing(win, false);
+                    }
+                    if let Some(u) = ui_states.get_mut(&win) {
+                        u.scroll_idx = u.scroll_idx.min(state.tasks.len().saturating_sub(6));
+                    }
+                    mark_all_dirty(dirty, hub_win, popouts);
+                }
             } else if let Some(tid) = other.strip_prefix("task_minus:") {
                 let delta = match tid {
                     "protein" => -25,

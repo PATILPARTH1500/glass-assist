@@ -8,8 +8,8 @@ use x11rb::protocol::{present, randr, shape, shm};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ClipOrdering, ColormapAlloc,
     ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity,
-    ImageFormat, NotifyMode, Pixmap as XPixmap, PropMode, Rectangle, VisualClass, Visualid,
-    Window, WindowClass,
+    ImageFormat, InputFocus, KeyButMask, NotifyMode, Pixmap as XPixmap, PropMode, Rectangle,
+    VisualClass, Visualid, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -174,6 +174,9 @@ pub enum UiEvent {
     ButtonPress { win: Window, button: u8, x: f32, y: f32, root_x: i32, root_y: i32, time: u32 },
     ButtonRelease { win: Window, button: u8, x: f32, y: f32, root_x: i32, root_y: i32, time: u32 },
     KeyEscape { win: Window },
+    KeyEnter { win: Window },
+    KeyBackspace { win: Window },
+    KeyChar { win: Window, ch: char },
     CloseRequested { win: Window },
     PresentComplete { win: Window, serial: u32 },
 }
@@ -675,6 +678,15 @@ impl X11Manager {
         }
     }
 
+    pub fn set_focus_for_typing(&self, win: Window, enable: bool) {
+        if enable {
+            let _ = self
+                .conn
+                .set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+        }
+    }
+
     pub fn set_pin_mode(&mut self, win: Window, mode: PinMode) {
         if let Some(mw) = self.windows.get_mut(&win) {
             mw.pin_mode = mode;
@@ -867,8 +879,16 @@ impl X11Manager {
                     });
                 }
                 Event::KeyPress(e) => {
-                    if e.detail == 9 {
-                        out.push(UiEvent::KeyEscape { win: e.event });
+                    match e.detail {
+                        9 => out.push(UiEvent::KeyEscape { win: e.event }),
+                        22 => out.push(UiEvent::KeyBackspace { win: e.event }),
+                        36 | 104 => out.push(UiEvent::KeyEnter { win: e.event }),
+                        code => {
+                            let shift = e.state.contains(KeyButMask::SHIFT);
+                            if let Some(ch) = evdev_keycode_to_char(code, shift) {
+                                out.push(UiEvent::KeyChar { win: e.event, ch });
+                            }
+                        }
                     }
                 }
                 Event::PropertyNotify(e) => {
@@ -904,6 +924,57 @@ impl X11Manager {
         }
         out
     }
+}
+
+fn evdev_keycode_to_char(code: u8, shift: bool) -> Option<char> {
+    let pair = match code {
+        10 => ('1', '!'),
+        11 => ('2', '@'),
+        12 => ('3', '#'),
+        13 => ('4', '$'),
+        14 => ('5', '%'),
+        15 => ('6', '^'),
+        16 => ('7', '&'),
+        17 => ('8', '*'),
+        18 => ('9', '('),
+        19 => ('0', ')'),
+        20 => ('-', '_'),
+        21 => ('=', '+'),
+        24 => ('q', 'Q'),
+        25 => ('w', 'W'),
+        26 => ('e', 'E'),
+        27 => ('r', 'R'),
+        28 => ('t', 'T'),
+        29 => ('y', 'Y'),
+        30 => ('u', 'U'),
+        31 => ('i', 'I'),
+        32 => ('o', 'O'),
+        33 => ('p', 'P'),
+        38 => ('a', 'A'),
+        39 => ('s', 'S'),
+        40 => ('d', 'D'),
+        41 => ('f', 'F'),
+        42 => ('g', 'G'),
+        43 => ('h', 'H'),
+        44 => ('j', 'J'),
+        45 => ('k', 'K'),
+        46 => ('l', 'L'),
+        47 => (';', ':'),
+        48 => ('\'', '"'),
+        52 => ('z', 'Z'),
+        53 => ('x', 'X'),
+        54 => ('c', 'C'),
+        55 => ('v', 'V'),
+        56 => ('b', 'B'),
+        57 => ('n', 'N'),
+        58 => ('m', 'M'),
+        59 => (',', '<'),
+        60 => ('.', '>'),
+        61 => ('/', '?'),
+        65 => (' ', ' '),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
 }
 
 fn query_net_workarea(conn: &RustConnection, root: Window, atom: Atom) -> Option<MonitorRect> {

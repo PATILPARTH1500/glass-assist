@@ -7,6 +7,7 @@ pub enum TrayEvent {
     ToggleLock,
     ResetPosition,
     ToggleAutostart,
+    CheckUpdates,
     Quit,
 }
 
@@ -61,6 +62,7 @@ mod linux_impl {
                 make_item(4, "Toggle Lock Ball Position"),
                 make_item(5, "Reset Position (Top-Right)"),
                 make_item(6, "Toggle Start on Login"),
+                make_item(9, "Check for Updates"),
                 make_sep(7),
                 make_item(8, "Quit Glass Assist"),
             ];
@@ -77,6 +79,7 @@ mod linux_impl {
                 4 => Some(TrayEvent::ToggleLock),
                 5 => Some(TrayEvent::ResetPosition),
                 6 => Some(TrayEvent::ToggleAutostart),
+                9 => Some(TrayEvent::CheckUpdates),
                 8 => Some(TrayEvent::Quit),
                 _ => None,
             };
@@ -249,6 +252,7 @@ mod win_impl {
                     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Toggle Lock Ball Position"));
                     let _ = AppendMenuW(menu, MF_STRING, 5, w!("Reset Position (Top-Right)"));
                     let _ = AppendMenuW(menu, MF_STRING, 6, w!("Toggle Start with Windows"));
+                    let _ = AppendMenuW(menu, MF_STRING, 9, w!("Check for Updates"));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, 8, w!("Quit Glass Assist"));
 
@@ -273,6 +277,7 @@ mod win_impl {
                         4 => Some(TrayEvent::ToggleLock),
                         5 => Some(TrayEvent::ResetPosition),
                         6 => Some(TrayEvent::ToggleAutostart),
+                        9 => Some(TrayEvent::CheckUpdates),
                         8 => Some(TrayEvent::Quit),
                         _ => None,
                     };
