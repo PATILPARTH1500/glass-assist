@@ -316,7 +316,7 @@ mod platform {
         GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
     use windows::Win32::System::Threading::GetSystemTimes;
-    use windows::Win32::UI::WindowsAndMessaging::LockWorkStation;
+    use windows::Win32::System::Shutdown::LockWorkStation;
 
     fn ft_to_u64(ft: FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)

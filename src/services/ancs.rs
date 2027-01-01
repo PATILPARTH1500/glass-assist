@@ -1,7 +1,9 @@
 use chrono::Local;
 #[cfg(target_os = "linux")]
 use futures_util::StreamExt;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
